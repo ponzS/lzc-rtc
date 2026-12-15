@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""One project executor for real Rust API, UDP and browser observations."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+os.chdir(ROOT)
+REPORTS = Path("spec-tests/.run-ac")
+CASES = {
+    "SC-HARDWARE-FIRST": ["negotiation/answer_uses_hardware_on_both_ends_before_codec_order"],
+    "SC-USABLE-FALLBACK": ["negotiation/usable_software_fallback_survives_unknown_decoder"],
+    "SC-BROWSER-PLAYBACK": ["browser/h264+h265+opus"],
+    "SC-RECOVERY-FEEDBACK": ["transport/feedback_retransmits_lost_packet_and_delivers_pli"],
+    "SC-CONNECTION-UNAVAILABLE": [
+        "negotiation/unsupported_hevc_falls_back_and_no_common_codec_fails_explicitly",
+        "negotiation/stalled_connection_expires_and_revocation_discards_pending_output",
+    ],
+    "SC-SESSION-REVOKED": ["transport/revoke_before_drain_discards_queued_video"],
+}
+CASES = {"media/sender/" + k: v for k, v in CASES.items()}
+
+
+def emit(status, **fields):
+    obj = dict(event="scenario" if "scenario" in fields else "phase", status=status, **fields)
+    print("AC_PROGRESS " + json.dumps(obj, ensure_ascii=False), file=sys.stderr, flush=True)
+
+
+def command(args, log, timeout=120):
+    proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=log, timeout=timeout, text=True)
+    log.write(proc.stdout)
+    log.flush()
+    if proc.returncode:
+        raise RuntimeError(f"{args[0]} exited with {proc.returncode}")
+    return proc.stdout
+
+
+def prepare(selected, options, work, log):
+    suites = {case.split("/")[0] for s in selected for case in CASES[s]}
+    available = {}
+    args = ["cargo", "test", "--locked", "--no-run", "--message-format=json"]
+    for suite in sorted(suites - {"browser"}):
+        args += ["--test", suite]
+    if suites - {"browser"}:
+        records = command(args, log, timeout=600)
+        for record in map(json.loads, records.splitlines()):
+            if record.get("executable"):
+                available[record["target"]["name"]] = record["executable"]
+    for suite in suites - {"browser"}:
+        tests = command([available[suite], "--list"], log)
+        for s in selected:
+            for case in CASES[s]:
+                group, name = case.split("/")
+                if suite == group and name + ": test" not in tests.splitlines():
+                    raise RuntimeError(f"test missing: {case}")
+    if "browser" in suites:
+        # Build the executable without the Rust test harness.
+        records = command(["cargo", "build", "--locked", "--example", "loopback",
+                           "--message-format=json"], log, timeout=600)
+        available["loopback"] = next(row["executable"] for row in map(json.loads, records.splitlines())
+                                     if row.get("executable") and row["target"]["name"] == "loopback")
+        if not options.get("--samples"):
+            if sys.platform != "darwin":
+                raise RuntimeError("supply --samples <dir> with h264 and h265 access units")
+            command(["clang", "-fobjc-arc", "-O2", "spec-tests/vt-sample.m",
+                     "-framework", "Foundation", "-framework", "VideoToolbox",
+                     "-framework", "CoreVideo", "-framework", "CoreMedia", "-o", work/"generate"], log)
+        if not options.get("--browser"):
+            if sys.platform != "darwin":
+                raise RuntimeError("supply --browser <chromium executable> with H.264 and H.265 support")
+            command(["swiftc", "spec-tests/loopback/webkit.swift", "-o", work/"webkit"], log)
+    return available
+
+
+def terminate(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def playback(executable, options, work, log):
+    for codec in ("h264", "h265"):
+        samples = Path(options.get("--samples", work)) / codec
+        if not options.get("--samples"):
+            command([work/"generate", codec, samples], log)
+        with subprocess.Popen([executable, samples, codec], stdout=subprocess.PIPE,
+                              stderr=log, text=True) as sender:
+            try:
+                address = sender.stdout.readline().strip()
+                if not address.startswith("http://127.0.0.1:"):
+                    raise RuntimeError("local WebRTC sender did not start")
+                if options.get("--browser"):
+                    with subprocess.Popen([options["--browser"], "--headless", "--no-first-run",
+                         "--disable-background-networking", "--autoplay-policy=no-user-gesture-required",
+                         "--user-data-dir=" + str(work/codec/"profile"), address],
+                         stdout=log, stderr=log) as browser:
+                        try:
+                            raw = sender.communicate(timeout=25)[0]
+                            log.write(raw)
+                        finally:
+                            terminate(browser)
+                else:
+                    raw = command([work/"webkit", address], log, timeout=20)
+                r = json.loads(raw)
+                if not (r.get("state") == "connected"
+                        and r.get("video", "").lower() == "video/" + codec
+                        and r.get("frames", 0) >= 20 and r.get("pictures", 0) >= 10
+                        and r.get("audio", "").lower() == "audio/opus"
+                        and (r.get("peak", 0) > 0.01 or r.get("audioEnergy", 0) > 0)):
+                    raise RuntimeError(f"{codec} browser playback unavailable: {r}")
+            finally:
+                terminate(sender)
+
+
+def run(args, results):
+    started = time.monotonic()
+    emit("running", phase="setup", message="Preparing WebRTC tests")
+    if len(args) % 2 or set(args[::2]) - {"--scenarios-file", "--samples", "--browser"}:
+        raise ValueError("expected --scenarios-file <file> [--samples <dir>] [--browser <executable>]")
+    options = dict(zip(args[::2], args[1::2]))
+    request = json.loads(Path(options["--scenarios-file"]).read_text())
+    selected = [s["global_id"] for s in request["scenarios"]]
+    if not selected or len(set(selected)) != len(selected) or not set(selected).issubset(CASES):
+        raise ValueError("empty, duplicate or unknown scenario selection")
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    archive = Path(tempfile.mkdtemp(dir=REPORTS, prefix="run-"))
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        with (archive/"setup.log").open("w") as log:
+            try:
+                available = prepare(selected, options, work, log)
+            except Exception as e:
+                raise RuntimeError(f"{e} (see {log.name})") from e
+        emit("passed", phase="setup", duration_seconds=time.monotonic()-started, message="Ready")
+        for scenario in selected:
+            started = time.monotonic()
+            emit("running", scenario=scenario)
+            path = archive / (scenario.split("/")[-1] + ".log")
+            result = dict(scenario=scenario, test_id=", ".join(CASES[scenario]), debug_report=str(path),
+                          evidence_granularity="scenario", status="passed")
+            try:
+                with path.open("w") as log:
+                    for case in CASES[scenario]:
+                        suite, test = case.split("/")
+                        if suite == "browser":
+                            playback(available["loopback"], options, work, log)
+                        else:
+                            command([available[suite], "--exact", test, "--nocapture"], log, timeout=20)
+            except Exception as e:
+                result.update(status="failed", error=f"{e} (see {path})")
+            result["duration_seconds"] = time.monotonic()-started
+            results.append(result)
+            emit(result["status"], scenario=scenario, duration_seconds=result["duration_seconds"])
+
+
+def main():
+    if sys.argv[1:3] == ["--action", "help"]:
+        print(json.dumps({"description":"WebRTC transport and browser playback", "options":[
+            {"name":"--samples","value":"<dir>","description":"H.264/H.265 frame directories",
+             "default":"generate with VideoToolbox on macOS"},
+            {"name":"--browser","value":"<executable>","description":"Chromium supporting both codecs",
+             "default":"ephemeral macOS WebKit"}]}))
+        return 0
+    if sys.argv[1:3] == ["--action", "discover"]:
+        print(json.dumps({"status":"passed","implementations":[
+            dict(scenario=s, test_id=", ".join(cases)) for s,cases in CASES.items()]}))
+        return 0
+    results = []
+    try:
+        if sys.argv[1:3] != ["--action","run"]:
+            raise ValueError("expected --action help, discover or run")
+        run(sys.argv[3:], results)
+        failed = any(r["status"] != "passed" for r in results)
+        print(json.dumps(dict(status="failed" if failed else "passed",results=results)))
+        return int(failed)
+    except Exception as e:
+        if not results:
+            emit("failed", phase="setup", message=str(e))
+        print(str(e),file=sys.stderr)
+        print(json.dumps(dict(status="failed",error=str(e),results=results)))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

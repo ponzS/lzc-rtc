@@ -1,0 +1,4 @@
+# 由 spec-workflow 管理的 run-ac 发布 tag 锁。
+module=gitee.com/linakesi/spec-workflow/run-ac
+version=v1.0.8
+protocol=spec-executor.v1

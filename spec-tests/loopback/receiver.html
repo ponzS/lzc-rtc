@@ -1,0 +1,84 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>lzc-rtc · WebRTC playback probe</title>
+<video autoplay muted playsinline width="640" height="360"></video>
+<audio autoplay muted></audio>
+<pre>Connecting…</pre>
+<script>
+const video = document.querySelector('video');
+const statusLine = document.querySelector('pre');
+const pc = new RTCPeerConnection({iceServers: [], bundlePolicy: "max-bundle"});
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+function finish(result) {
+    statusLine.textContent = JSON.stringify(result);
+    if (window.webkit?.messageHandlers?.report) {
+        window.webkit.messageHandlers.report.postMessage(statusLine.textContent);
+    } else {
+        fetch('/report', {method: 'POST', body: statusLine.textContent}).catch(() => {});
+    }
+}
+async function receive() {
+    const audio = new AudioContext();
+    const analyser = audio.createAnalyser();
+    const mute = audio.createGain();
+    mute.gain.value = 0;
+    analyser.connect(mute).connect(audio.destination);
+    audio.resume().catch(() => {});
+    pc.ontrack = ({track}) => {
+        const stream = new MediaStream([track]);
+        if (track.kind === 'video') {
+            video.srcObject = stream;
+            video.play().catch(e => finish({error: String(e)}));
+        } else {
+            // Chromium needs a media element pulling the remote audio track
+            // even when Web Audio is analyzing the stream without speakers.
+            const player = document.querySelector('audio');
+            player.srcObject = stream;
+            player.play().catch(e => finish({error: String(e)}));
+            audio.createMediaStreamSource(stream).connect(analyser);
+        }
+    };
+    for (const kind of ['video', 'audio']) pc.addTransceiver(kind, {direction: 'recvonly'});
+    // The receiver initiates ICE checks toward the answer's loopback candidate.
+    await pc.setLocalDescription(await pc.createOffer());
+    const response = await fetch('/offer', {method:'POST', body:pc.localDescription.sdp});
+    const sdp = await response.text();
+    if (!response.ok) throw Error(sdp);
+    await pc.setRemoteDescription({type:'answer', sdp});
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 9;
+    const ctx = canvas.getContext('2d', {willReadFrequently:true});
+    const samples = new Float32Array(analyser.fftSize);
+    const pictures = new Set();
+    let peak = 0;
+    let result = {};
+    for (let i = 0; i < 90; i++) {
+        await sleep(100);
+        if (video.readyState >= 2) {
+            ctx.drawImage(video, 0, 0, 16, 9);
+            pictures.add(ctx.getImageData(0, 0, 16, 9).data.join(','));
+        }
+        analyser.getFloatTimeDomainData(samples);
+        for (const value of samples) peak = Math.max(peak, Math.abs(value));
+        const stats = await pc.getStats();
+        result = {state:pc.connectionState, pictures:pictures.size, peak};
+        for (const report of stats.values()) {
+            if (report.type !== 'inbound-rtp') continue;
+            const mime = stats.get(report.codecId)?.mimeType;
+            if (report.kind === 'video') {
+                Object.assign(result, {video:mime, frames:report.framesDecoded,
+                    decoder:report.decoderImplementation ?? 'unknown',
+                    powerEfficient:report.powerEfficientDecoder ?? null});
+            } else if (report.kind === 'audio') {
+                Object.assign(result, {audio:mime, audioEnergy:report.totalAudioEnergy,
+                    audioPackets:report.packetsReceived, samples:report.totalSamplesReceived,
+                    concealed:report.concealedSamples, context:audio.state});
+            }
+        }
+        if (pictures.size >= 10 && result.frames >= 20 && (peak > 0.01 || result.audioEnergy > 0)) break;
+    }
+    finish(result);
+}
+receive().catch(e => finish({error:String(e), state:pc.connectionState}));
+</script>

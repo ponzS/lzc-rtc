@@ -1,0 +1,9 @@
+domains:
+  media:
+    paths:
+      - src/**
+      - Cargo.toml
+      - Cargo.lock
+      - spec-tests/**
+rules:
+  - path_domain: spec/{domain}/**
