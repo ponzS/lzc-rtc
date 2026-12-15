@@ -1,11 +1,5 @@
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
-
-use str0m::bwe::Bitrate;
-use str0m::change::SdpOffer;
-use str0m::format::{Codec, PayloadParams};
-use str0m::media::{Direction, Mid, Pt};
-use str0m::{Candidate, Rtc, RtcConfig};
+use std::time::Duration;
 
 use crate::Error;
 
@@ -71,7 +65,7 @@ impl Config {
         }
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.local_addr.port() == 0
             || self.local_addr.ip().is_unspecified()
             || self.local_addr.ip().is_multicast()
@@ -98,44 +92,52 @@ pub struct Negotiated {
     pub video_level: u8,
 }
 
+use crate::offer::{self, Section};
+use std::fmt::Write;
+
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Track {
-    pub mid: Mid,
-    pub pt: Pt,
+pub(crate) struct Stream {
+    pub ssrc: u32,
+    pub pt: u8,
+    pub twcc: Option<u8>,
 }
-
-pub(crate) struct Transport {
-    pub rtc: Rtc,
-    pub negotiated: Negotiated,
-    pub video: Track,
-    pub audio: Option<Track>,
-    pub answer: String,
+pub(crate) struct Plan {
+    pub selected: Negotiated,
     pub alternatives: Vec<VideoPath>,
+    pub video: Stream,
+    pub audio: Option<Stream>,
+    pub rtx: Option<Stream>,
+    pub active: bool,
+    pub fingerprint: [u8; 32],
+    pub username: String,
+    pub password: String,
+    pub peer_password: String,
+    pub cname: String,
+    pub answer: String,
 }
 
-// Filter BEFORE creating the answer. Switching payload families after accepting
-// an offer would produce a valid SDP describing the wrong encoder.
-fn video_config(path: VideoPath) -> RtcConfig {
-    let mut cfg = RtcConfig::new().clear_codecs().enable_opus(true, false);
-    match path.codec {
-        VideoCodec::H264 => {
-            cfg.codec_config()
-                .add_h264(108.into(), Some(109.into()), true, 0x42e01f)
-        }
-        VideoCodec::H265 => cfg = cfg.enable_h265(true),
+fn random_id() -> Result<u32, Error> {
+    getrandom::u32().map_err(|_| Error::Crypto)
+}
+fn token() -> Result<String, Error> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Crypto)?;
+    let mut s = String::with_capacity(32);
+    for b in bytes {
+        write!(s, "{b:02x}").unwrap();
     }
-    cfg
+    Ok(s)
 }
 
-fn compatible_paths(paths: &[VideoPath], params: &[PayloadParams]) -> Vec<(VideoPath, u8)> {
-    let mut choices: Vec<_> = paths
-        .iter()
-        .copied()
-        .filter(|p| p.decoder != Decoder::Unsupported)
-        .collect();
-    // Software is always an eligible fallback. Unknown decoder capability is
-    // common on browsers that restrict hardware information for privacy.
-    choices.sort_by_key(|p| {
+pub(crate) fn select(
+    config: &Config,
+    sections: &[Section<'_>],
+    local_fingerprint: &[u8; 32],
+) -> Result<Plan, Error> {
+    let media = sections.iter().find(|s| !s.audio).ok_or(Error::NoVideo)?;
+    let mut paths = config.video.clone();
+    paths.retain(|p| p.decoder != Decoder::Unsupported);
+    paths.sort_by_key(|p| {
         std::cmp::Reverse((
             p.encoder == Encoder::Hardware && p.decoder == Decoder::Hardware,
             p.encoder == Encoder::Hardware,
@@ -143,121 +145,178 @@ fn compatible_paths(paths: &[VideoPath], params: &[PayloadParams]) -> Vec<(Video
             p.codec == VideoCodec::H265,
         ))
     });
-    let mut compatible = Vec::new();
-    for path in choices {
-        if compatible
+    let mut options: Vec<(VideoPath, u8, u8)> = Vec::new();
+    for path in paths {
+        if !options
             .iter()
-            .any(|(v, _): &(VideoPath, u8)| v.codec == path.codec && v.encoder == path.encoder)
+            .any(|(p, _, _)| p.codec == path.codec && p.encoder == path.encoder)
+            && let Some((pt, level)) = media.video(path.codec)
         {
-            continue;
-        }
-        let mut cfg = video_config(path);
-        let codec = match path.codec {
-            VideoCodec::H264 => Codec::H264,
-            VideoCodec::H265 => Codec::H265,
-        };
-        for &p in params {
-            let spec = p.spec();
-            if spec.codec != codec
-                || spec.clock_rate.get() != 90_000
-                || cfg.codec_config().match_params(p).is_none()
-            {
-                continue;
-            }
-            let fmt = spec.format;
-            let level = match path.codec {
-                VideoCodec::H264 if fmt.packetization_mode == Some(1) => {
-                    fmt.profile_level_id.unwrap_or(0x42e01f) as u8
-                }
-                VideoCodec::H265 if fmt.sprop_max_don_diff.unwrap_or(0) == 0 => {
-                    let Some(ptl) = fmt.h265_profile_tier_level else {
-                        continue;
-                    };
-                    if ptl.profile_id() != 1 || ptl.tier_flag() != 0 {
-                        continue;
-                    }
-                    ptl.level_id()
-                }
-                _ => continue,
-            };
-            compatible.push((path, level));
-            break;
+            options.push((path, pt, level));
         }
     }
-    compatible
-}
-
-pub(crate) fn accept(config: &Config, offer: &str, now: Instant) -> Result<Transport, Error> {
-    config.validate()?;
-    let offer = crate::offer::prepare(offer)?;
-    let offer = SdpOffer::from_sdp_string(&offer).map_err(|_| Error::InvalidOffer)?;
-    let mut video_params = None;
-    let mut has_audio = false;
-    for line in &offer.media_lines {
-        if line.disabled || line.direction() != Direction::RecvOnly {
+    let (path, pt, video_level) = options.first().copied().ok_or(Error::NoVideo)?;
+    let alternatives = options.into_iter().skip(1).map(|v| v.0).collect();
+    let video = Stream {
+        ssrc: random_id()?.max(1),
+        pt,
+        twcc: media.twcc(pt),
+    };
+    let rtx = media
+        .rtx(pt)
+        .filter(|_| media.feedback(pt, "nack"))
+        .map(|pt| Stream {
+            ssrc: video.ssrc.wrapping_add(1).max(1),
+            pt,
+            twcc: video.twcc,
+        });
+    let audio = if let Some(a) = sections.iter().find(|s| s.audio)
+        && let Some(pt) = a.opus()
+    {
+        if pt == video.pt || rtx.is_some_and(|r| r.pt == pt) {
             return Err(Error::InvalidOffer);
         }
-        match line.typ.to_string().as_str() {
-            "video" if video_params.is_none() => video_params = Some(line.rtp_params()),
-            "audio" if !has_audio => {
-                has_audio = true;
-            }
-            _ => return Err(Error::InvalidOffer),
+        Some(Stream {
+            ssrc: video.ssrc.wrapping_add(2).max(2),
+            pt,
+            twcc: a.twcc(pt),
+        })
+    } else {
+        None
+    };
+    let selected = Negotiated {
+        video: path,
+        video_pt: pt,
+        video_level,
+        rtx_pt: rtx.map(|r| r.pt),
+        opus_pt: audio.map(|a| a.pt),
+    };
+    let cname = token()?;
+    let ufrag = token()?;
+    let password = token()?;
+    let peer_password = media.transport.password.to_owned();
+    let username = format!("{ufrag}:{}", media.transport.ufrag);
+    let active = media.transport.active;
+    let role = if active { "active" } else { "passive" };
+    let local = config.local_addr;
+    let mut fingerprint = String::with_capacity(95);
+    for b in local_fingerprint {
+        if !fingerprint.is_empty() {
+            fingerprint.push(':')
+        }
+        write!(fingerprint, "{b:02X}").unwrap();
+    }
+    let mut answer = format!(
+        "v=0\r\no=- {} 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE",
+        random_id()?
+    );
+    for s in sections {
+        if !s.audio || audio.is_some() {
+            write!(answer, " {}", s.mid).unwrap();
         }
     }
-    let mut paths =
-        compatible_paths(&config.video, &video_params.ok_or(Error::NoVideo)?).into_iter();
-    let (path, video_level) = paths.next().ok_or(Error::NoVideo)?;
-    let alternatives = paths.map(|(path, _)| path).collect();
-    let mut rtc = video_config(path)
-        .enable_bwe(Some(Bitrate::bps(config.initial_bps)))
-        .set_stats_interval(Some(config.stats_interval))
-        .build(now);
-    rtc.bwe()
-        .set_bitrate(Bitrate::ZERO, Bitrate::bps(config.desired_bps));
-    let host = Candidate::host(config.local_addr, "udp").map_err(|_| Error::InvalidConfig)?;
-    rtc.add_local_candidate(host).ok_or(Error::InvalidConfig)?;
-    let answer = rtc.sdp_api().accept_offer(offer)?;
-
-    let mut video = None;
-    let mut audio = None;
-    let mut rtx_pt = None;
-    for line in &answer.media_lines {
-        if line.disabled || line.direction() != Direction::SendOnly {
+    answer.push_str("\r\na=msid-semantic: WMS desktop\r\n");
+    let mut first = true;
+    for s in sections {
+        let kind = if s.audio { "audio" } else { "video" };
+        let mid = s.mid;
+        let Some(track) = (if s.audio { audio } else { Some(video) }) else {
+            write!(answer,"m=audio 0 UDP/TLS/RTP/SAVPF {}\r\nc=IN IP4 0.0.0.0\r\na=mid:{mid}\r\na=inactive\r\n",s.pts[0]).unwrap();
             continue;
+        };
+        let pt = track.pt;
+        write!(answer, "m={kind} 9 UDP/TLS/RTP/SAVPF {pt}").unwrap();
+        if !s.audio
+            && let Some(r) = rtx
+        {
+            write!(answer, " {}", r.pt).unwrap();
         }
-        for p in line.rtp_params() {
-            let track = Track {
-                mid: line.mid(),
-                pt: p.pt(),
-            };
-            match p.spec().codec {
-                Codec::H264 | Codec::H265 if video.is_none() => {
-                    video = Some(track);
-                    rtx_pt = p.resend().map(|pt| *pt);
-                }
-                Codec::Opus => audio = Some(track),
-                _ => {}
-            }
+        write!(answer,"\r\nc=IN IP4 0.0.0.0\r\na=mid:{mid}\r\na=sendonly\r\na=rtcp-mux\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:{password}\r\na=fingerprint:sha-256 {fingerprint}\r\na=setup:{role}\r\n").unwrap();
+        if first {
+            write!(
+                answer,
+                "a=candidate:1 1 udp 2130706431 {} {} typ host\r\na=end-of-candidates\r\n",
+                local.ip(),
+                local.port()
+            )
+            .unwrap();
+            first = false;
+        }
+        if let Some(id) = track.twcc {
+            write!(
+                answer,
+                "a=extmap:{id} {}\r\na=rtcp-fb:{pt} transport-cc\r\n",
+                offer::TWCC
+            )
+            .unwrap();
+        }
+        if s.audio {
+            write!(answer, "a=rtpmap:{pt} opus/48000/2\r\n").unwrap();
+        } else {
+            video_lines(&mut answer, s, selected, video, rtx);
+        }
+        write!(
+            answer,
+            "a=msid:desktop {kind}\r\na=ssrc:{} cname:{cname}\r\na=ssrc:{} msid:desktop {kind}\r\n",
+            track.ssrc, track.ssrc
+        )
+        .unwrap();
+        if !s.audio
+            && let Some(r) = rtx
+        {
+            write!(
+                answer,
+                "a=ssrc:{} cname:{cname}\r\na=ssrc:{} msid:desktop video\r\n",
+                r.ssrc, r.ssrc
+            )
+            .unwrap();
         }
     }
-    let video = video.ok_or(Error::NoVideo)?;
-    if let Some(stream) = rtc.direct_api().stream_tx_by_mid(video.mid, None) {
-        // Keep a short retransmit window so old screen contents do not displace fresh frames.
-        stream.set_rtx_cache(1024, Duration::from_millis(500), Some(0.15));
-    }
-    Ok(Transport {
-        rtc,
-        video,
-        audio,
-        answer: answer.to_sdp_string(),
+    Ok(Plan {
+        selected,
         alternatives,
-        negotiated: Negotiated {
-            video: path,
-            video_level,
-            video_pt: *video.pt,
-            rtx_pt,
-            opus_pt: audio.map(|a| *a.pt),
-        },
+        video,
+        rtx,
+        audio,
+        active,
+        username,
+        password,
+        peer_password,
+        fingerprint: media.transport.fingerprint,
+        cname,
+        answer,
     })
+}
+
+fn video_lines(
+    out: &mut String,
+    section: &Section<'_>,
+    n: Negotiated,
+    video: Stream,
+    rtx: Option<Stream>,
+) {
+    let pt = n.video_pt;
+    let level = n.video_level;
+    let fmtp = match n.video.codec {
+        VideoCodec::H264 => format!("packetization-mode=1;profile-level-id=42e0{level:02x}"),
+        VideoCodec::H265 => format!("profile-id=1;tier-flag=0;level-id={level};tx-mode=SRST"),
+    };
+    let name = match n.video.codec {
+        VideoCodec::H264 => "H264",
+        VideoCodec::H265 => "H265",
+    };
+    write!(out, "a=rtpmap:{pt} {name}/90000\r\na=fmtp:{pt} {fmtp}\r\n").unwrap();
+    for kind in ["nack", "nack pli", "ccm fir", "goog-remb"] {
+        if section.feedback(pt, kind) {
+            write!(out, "a=rtcp-fb:{pt} {kind}\r\n").unwrap();
+        }
+    }
+    if let Some(r) = rtx {
+        write!(
+            out,
+            "a=rtpmap:{} rtx/90000\r\na=fmtp:{} apt={pt}\r\na=ssrc-group:FID {} {}\r\n",
+            r.pt, r.pt, video.ssrc, r.ssrc
+        )
+        .unwrap();
+    }
 }

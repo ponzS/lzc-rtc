@@ -1,30 +1,205 @@
-use crate::{Error, Session, Track, VideoCodec};
-use std::sync::Arc;
-use std::time::Instant;
-use str0m::media::{Frequency, MediaTime};
+//! Annex B access units remain shared until the pacer needs the next packet.
+//! The retransmission buffer keeps packet-sized slices, never an entire old frame.
+use crate::{Error, Session, VideoCodec};
+use std::{collections::VecDeque, ops::Range, sync::Arc, time::Instant};
 
-impl Session {
-    /// Check before capturing/encoding. Dropping a raw frame here preserves
-    /// reference continuity, unlike dropping an already encoded delta frame.
-    pub fn video_ready(&mut self, now: Instant) -> bool {
-        if !self.is_connected() || self.pending {
-            return false;
+const MAX_PAYLOAD: usize = 1150;
+const MAX_FRAME: usize = 8 * 1024 * 1024;
+const VIDEO_HIGH_WATER: usize = 2 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct Payload {
+    pub timestamp: u32,
+    pub marker: bool,
+    pub body: Vec<u8>,
+}
+
+struct Frame {
+    data: Arc<[u8]>,
+    codec: VideoCodec,
+    nals: VecDeque<Range<usize>>,
+    offset: usize,
+    timestamp: u32,
+    queued: Instant,
+}
+
+fn prefix(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(&[0, 0, 0, 1]) {
+        Some(4)
+    } else if bytes.starts_with(&[0, 0, 1]) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+impl Frame {
+    fn parse(
+        data: Arc<[u8]>,
+        codec: VideoCodec,
+        timestamp: u32,
+        queued: Instant,
+    ) -> Result<(Self, bool), Error> {
+        if data.len() > MAX_FRAME {
+            return Err(Error::InvalidMedia);
         }
-        let mut api = self.rtc.direct_api();
-        let queue = api
-            .stream_tx_by_mid(self.video.mid, None)
-            .and_then(|s| s.queue_info());
-        queue.is_none_or(|q| {
-            q.byte_size() < 2 * 1024 * 1024
-                && q.first_unsent().is_none_or(|first| {
-                    now.saturating_duration_since(first) < self.config.max_queue_delay
-                })
-        })
+        let mut nals = VecDeque::new();
+        let mut start = prefix(&data).ok_or(Error::InvalidMedia)?;
+        let (mut vps, mut sps, mut pps) = (false, false, false);
+        let mut independent = None;
+        loop {
+            let rest = &data[start..];
+            let next = rest
+                .windows(3)
+                .position(|w| w == [0, 0, 1])
+                .map(|p| start + p);
+            let mut end = next.unwrap_or(data.len());
+            while end > start && data[end - 1] == 0 {
+                end -= 1
+            }
+            if nals.len() >= 4096 || end - start < 2 || data[start] & 0x80 != 0 {
+                return Err(Error::InvalidMedia);
+            }
+            let h = data[start];
+            match codec {
+                VideoCodec::H264 => match h & 31 {
+                    1..=4 => {
+                        independent.get_or_insert(false);
+                    }
+                    5 => {
+                        independent.get_or_insert(sps && pps);
+                    }
+                    7 => sps = true,
+                    8 => pps = true,
+                    6 | 9..=23 => {}
+                    _ => return Err(Error::InvalidMedia),
+                },
+                VideoCodec::H265 => {
+                    if end - start < 3 || data[start + 1] & 7 == 0 {
+                        return Err(Error::InvalidMedia);
+                    }
+                    match (h >> 1) & 63 {
+                        16..=21 => {
+                            independent.get_or_insert(vps && sps && pps);
+                        }
+                        0..=31 => {
+                            independent.get_or_insert(false);
+                        }
+                        32 => vps = true,
+                        33 => sps = true,
+                        34 => pps = true,
+                        35..=47 => {}
+                        _ => return Err(Error::InvalidMedia),
+                    }
+                }
+            }
+            nals.push_back(start..end);
+            let Some(index) = next else { break };
+            start = index + 3;
+        }
+        Ok((
+            Self {
+                data,
+                codec,
+                nals,
+                offset: 0,
+                timestamp,
+                queued,
+            },
+            independent.ok_or(Error::InvalidMedia)?,
+        ))
     }
 
-    /// Write one complete Annex B access unit in presentation order (no B frames).
-    /// Pass the capture time on the same monotonic clock used for audio and ICE.
-    /// An Arc from the encoder can be passed through without copying the frame.
+    // RFC 6184 FU-A and RFC 7798 FU. Only the last packet of the access unit
+    // gets the marker bit, including when parameter sets arrive in band.
+    fn packet(&mut self) -> Payload {
+        let nal = &self.data[self.nals[0].clone()];
+        let mut body = Vec::with_capacity(nal.len().min(MAX_PAYLOAD));
+        if nal.len() <= MAX_PAYLOAD {
+            body.extend_from_slice(nal);
+            self.offset = nal.len();
+        } else {
+            let start = self.offset == 0;
+            let header = if self.codec == VideoCodec::H264 { 1 } else { 2 };
+            if start {
+                self.offset = header
+            }
+            let end = (self.offset + MAX_PAYLOAD - header - 1).min(nal.len());
+            let flags = if start {
+                0x80
+            } else if end == nal.len() {
+                0x40
+            } else {
+                0
+            };
+            if header == 1 {
+                body.extend_from_slice(&[(nal[0] & 0xe0) | 28, flags | (nal[0] & 31)]);
+            } else {
+                body.extend_from_slice(&[
+                    (nal[0] & 0x81) | (49 << 1),
+                    nal[1],
+                    flags | ((nal[0] >> 1) & 63),
+                ]);
+            }
+            body.extend_from_slice(&nal[self.offset..end]);
+            self.offset = end;
+        }
+        if self.offset == nal.len() {
+            self.nals.pop_front();
+            self.offset = 0
+        }
+        Payload {
+            timestamp: self.timestamp,
+            marker: self.nals.is_empty(),
+            body,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Queue {
+    video: VecDeque<Frame>,
+    pub audio: VecDeque<Payload>,
+    bytes: usize,
+    video_time: Option<u64>,
+    audio_time: Option<u64>,
+}
+impl Queue {
+    pub fn has_video(&self) -> bool {
+        !self.video.is_empty()
+    }
+    pub fn next_video(&mut self) -> Option<Payload> {
+        let packet = self.video.front_mut()?.packet();
+        if packet.marker {
+            self.bytes -= self.video.pop_front()?.data.len()
+        }
+        Some(packet)
+    }
+}
+
+fn timestamp(start: Instant, at: Instant, rate: u32, previous: Option<u64>) -> Result<u64, Error> {
+    let elapsed = at
+        .checked_duration_since(start)
+        .ok_or(Error::InvalidTimestamp)?;
+    let ticks = u64::try_from(elapsed.as_nanos() * u128::from(rate) / 1_000_000_000)
+        .map_err(|_| Error::InvalidTimestamp)?;
+    if previous.is_some_and(|v| ticks <= v) {
+        return Err(Error::InvalidTimestamp);
+    }
+    Ok(ticks)
+}
+impl Session {
+    /// Check before encoding. A skipped raw frame does not break prediction.
+    pub fn video_ready(&mut self, now: Instant) -> bool {
+        self.is_connected()
+            && !self.pending
+            && self.queue.bytes < VIDEO_HIGH_WATER
+            && self.queue.video.len() < 8
+            && self.queue.video.front().is_none_or(|frame| {
+                now.saturating_duration_since(frame.queued) < self.config.max_queue_delay
+            })
+    }
+    /// Submit one complete Annex B access unit in presentation order.
     pub fn write_video(
         &mut self,
         codec: VideoCodec,
@@ -38,31 +213,31 @@ impl Session {
         if codec != self.negotiated.video.codec {
             return Err(Error::WrongCodec);
         }
-        if !self.video_ready(captured) {
-            self.needs_keyframe = true;
-            return Err(Error::Backpressure);
+        let ticks = timestamp(self.start, captured, 90000, self.queue.video_time)?;
+        let ts = self.sender.video.base.wrapping_add(ticks as u32);
+        let (frame, independent) = Frame::parse(data.into(), codec, ts, captured)?;
+        // A fresh independent frame can safely supersede stale video, even
+        // mid-fragment. Keep sequence numbers, pacing and Opus continuous.
+        if !self.video_ready(captured.max(self.now)) {
+            if !independent {
+                self.needs_keyframe = true;
+                return Err(Error::Backpressure);
+            }
+            self.queue.video.clear();
+            self.queue.bytes = 0;
+            self.sender.clear();
         }
-        let data = data.into();
-        if data.is_empty() || data.len() > 8 * 1024 * 1024 {
-            return Err(Error::InvalidMedia);
-        }
-        let independent = access_unit(codec, &data)?;
         if self.needs_keyframe && !independent {
             return Err(Error::KeyframeRequired);
         }
-        let ticks = self.submit(
-            self.video,
-            captured,
-            data,
-            Frequency::NINETY_KHZ,
-            self.video_time,
-        )?;
+        self.queue.bytes += frame.data.len();
+        self.queue.video.push_back(frame);
+        self.queue.video_time = Some(ticks);
         self.needs_keyframe = false;
-        self.video_time = Some(ticks);
+        self.advance(captured);
         Ok(())
     }
-
-    /// Write one Opus packet, not an Ogg page. The RTP clock is always 48 kHz.
+    /// Submit one Opus packet, with the capture clock shared by the video stream.
     pub fn write_opus(
         &mut self,
         captured: Instant,
@@ -72,84 +247,23 @@ impl Session {
         if !self.is_connected() {
             return Err(Error::NotConnected);
         }
-        let track = self.audio.ok_or(Error::NoOpus)?;
-        let data = data.into();
-        if data.is_empty() || data.len() > 1100 {
+        let track = self.sender.audio.as_ref().ok_or(Error::NoOpus)?;
+        let body = data.into();
+        if body.is_empty() || body.len() > 1100 {
             return Err(Error::InvalidMedia);
         }
-        self.audio_time = Some(self.submit(
-            track,
-            captured,
-            data,
-            Frequency::FORTY_EIGHT_KHZ,
-            self.audio_time,
-        )?);
+        let ticks = timestamp(self.start, captured, 48000, self.queue.audio_time)?;
+        let marker = self.queue.audio_time.is_none_or(|t| ticks - t > 5760);
+        if self.queue.audio.len() >= 8 {
+            self.queue.audio.pop_front();
+        }
+        self.queue.audio.push_back(Payload {
+            timestamp: track.base.wrapping_add(ticks as u32),
+            marker,
+            body: body.to_vec(),
+        });
+        self.queue.audio_time = Some(ticks);
+        self.advance(captured);
         Ok(())
-    }
-
-    fn submit(
-        &mut self,
-        track: Track,
-        captured: Instant,
-        data: Arc<[u8]>,
-        rate: Frequency,
-        previous: Option<u64>,
-    ) -> Result<u64, Error> {
-        let elapsed = captured
-            .checked_duration_since(self.start)
-            .ok_or(Error::InvalidTimestamp)?;
-        let ticks = u64::try_from(elapsed.as_nanos() * u128::from(rate.get()) / 1_000_000_000)
-            .map_err(|_| Error::InvalidTimestamp)?;
-        if previous.is_some_and(|v| ticks <= v) {
-            return Err(Error::InvalidTimestamp);
-        }
-        let writer = self.rtc.writer(track.mid).ok_or(Error::NotConnected)?;
-        self.pending = true;
-        writer.write(track.pt, captured, MediaTime::new(ticks, rate), data)?;
-        Ok(ticks)
-    }
-}
-
-// Inspect only the headers through the first coded slice. Never walk or copy a
-// full 4K slice just to decide whether the stream can start at this frame.
-fn access_unit(codec: VideoCodec, mut bytes: &[u8]) -> Result<bool, Error> {
-    let (mut vps, mut sps, mut pps) = (false, false, false);
-    loop {
-        let nal = bytes
-            .strip_prefix(&[0, 0, 0, 1])
-            .or_else(|| bytes.strip_prefix(&[0, 0, 1]))
-            .ok_or(Error::InvalidMedia)?;
-        if nal.len() < 2 || nal[0] & 0x80 != 0 {
-            return Err(Error::InvalidMedia);
-        }
-        match codec {
-            VideoCodec::H264 => match nal[0] & 0x1f {
-                1..=4 => return Ok(false),
-                5 => return Ok(sps && pps),
-                7 => sps = true,
-                8 => pps = true,
-                6 | 9..=23 => {}
-                _ => return Err(Error::InvalidMedia),
-            },
-            VideoCodec::H265 => {
-                if nal.len() < 3 || nal[1] & 7 == 0 {
-                    return Err(Error::InvalidMedia);
-                }
-                match (nal[0] >> 1) & 0x3f {
-                    16..=21 => return Ok(vps && sps && pps),
-                    0..=31 => return Ok(false),
-                    32 => vps = true,
-                    33 => sps = true,
-                    34 => pps = true,
-                    35..=47 => {}
-                    _ => return Err(Error::InvalidMedia),
-                }
-            }
-        }
-        let next = nal
-            .windows(3)
-            .position(|w| w == [0, 0, 1])
-            .ok_or(Error::InvalidMedia)?;
-        bytes = &nal[next..];
     }
 }

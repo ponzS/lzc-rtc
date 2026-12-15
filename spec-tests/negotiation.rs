@@ -179,9 +179,23 @@ fn webkit_hevc_defaults_apply_only_to_the_video_payload() {
     assert_eq!(session.negotiated().video.codec, VideoCodec::H265);
     assert_eq!(session.negotiated().video_level, 93);
     assert!(answer.contains("opus/48000"));
-    let main10 = sdp.replace(original, &format!("{prefix}profile-id=2;level-id=93"));
-    let (fallback, _) = Session::accept(config(hw, hw), &main10, Instant::now()).unwrap();
-    assert_eq!(fallback.negotiated().video.codec, VideoCodec::H264);
+    for unsupported in [
+        "profile-id=2;level-id=93",
+        "profile-id=1;tx-mode=MRST",
+        "profile-space=1;profile-id=1",
+        "profile-id=1;sprop-max-don-diff=8",
+        "profile-id=1;profile-id=2",
+        &format!("profile-id=1\r\n{prefix}profile-id=2"),
+    ] {
+        let body = sdp.replace(original, &format!("{prefix}{unsupported}"));
+        let (fallback, answer) = Session::accept(config(hw, hw), &body, Instant::now()).unwrap();
+        assert_eq!(
+            fallback.negotiated().video.codec,
+            VideoCodec::H264,
+            "{unsupported}"
+        );
+        assert!(answer.contains("opus/48000") && !answer.contains("H265/90000"));
+    }
 }
 
 #[test]
@@ -193,4 +207,21 @@ fn unsupported_audio_does_not_prevent_compatible_video() {
     assert_eq!(session.negotiated().opus_pt, None);
     assert!(answer.contains("H264/90000"));
     assert!(!answer.contains("opus/48000"));
+}
+
+#[test]
+fn crypto_preparation_never_reuses_a_peers_identity_or_ice_secret() {
+    Session::prepare().unwrap();
+    let hw = (Encoder::Hardware, Decoder::Unknown);
+    let sdp = offer(true, true, true, Direction::RecvOnly);
+    let answer = || {
+        Session::accept(config(hw, hw), &sdp, Instant::now())
+            .unwrap()
+            .1
+    };
+    let (first, second) = (answer(), answer());
+    for attr in ["a=fingerprint:sha-256 ", "a=ice-ufrag:", "a=ice-pwd:"] {
+        let value = first.lines().find(|line| line.starts_with(attr)).unwrap();
+        assert!(!second.contains(value));
+    }
 }

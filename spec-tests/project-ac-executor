@@ -13,12 +13,21 @@ os.chdir(ROOT)
 REPORTS = Path("spec-tests/.run-ac")
 CASES = {
     "SC-HARDWARE-FIRST": ["negotiation/answer_uses_hardware_on_both_ends_before_codec_order"],
-    "SC-USABLE-FALLBACK": ["negotiation/usable_software_fallback_survives_unknown_decoder"],
+    "SC-USABLE-FALLBACK": [
+        "negotiation/usable_software_fallback_survives_unknown_decoder",
+        "negotiation/webkit_hevc_defaults_apply_only_to_the_video_payload",
+    ],
     "SC-BROWSER-PLAYBACK": ["browser/h264+h265+opus"],
-    "SC-RECOVERY-FEEDBACK": ["transport/feedback_retransmits_lost_packet_and_delivers_pli"],
+    "SC-RECOVERY-FEEDBACK": [
+        "transport/feedback_retransmits_lost_packet_and_delivers_pli",
+        "transport/repairs_three_consecutive_missing_packets",
+        "transport/fresh_desktop_keyframe_supersedes_stale_video",
+    ],
     "SC-CONNECTION-UNAVAILABLE": [
         "negotiation/unsupported_hevc_falls_back_and_no_common_codec_fails_explicitly",
         "negotiation/stalled_connection_expires_and_revocation_discards_pending_output",
+        "transport/fingerprint_mismatch_never_authorizes_media",
+        "transport/expires_when_authenticated_checks_stop",
     ],
     "SC-SESSION-REVOKED": ["transport/revoke_before_drain_discards_queued_video"],
 }

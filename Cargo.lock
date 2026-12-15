@@ -533,10 +533,19 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "lzc-rtc"
 version = "0.1.0"
 dependencies = [
+ "crc",
+ "dimpl",
+ "getrandom 0.3.4",
  "opus",
  "str0m",
+ "str0m-apple-crypto",
+ "str0m-aws-lc-rs",
+ "str0m-proto",
+ "str0m-wincrypto",
+ "subtle",
  "thiserror",
  "tiny_http",
+ "zeroize",
 ]
 
 [[package]]

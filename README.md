@@ -2,7 +2,16 @@
 
 懒猫远程的单向 WebRTC 发送库。一个 Rust 实例对应一个已授权的浏览器会话。宿主提供压缩后的 H.264 或 H.265 视频和可选的 Opus 音频。库返回浏览器可用的 SDP、待发送的 UDP 包、连接状态与编码反馈。
 
-库通过 Cargo 集成，无需常驻进程。它不启动线程、不创建套接字，不访问屏幕、输入设备或剪贴板。正常依赖不含 FFmpeg、音视频编码器或 HTTP 服务。WebRTC 协议使用 [str0m](https://github.com/algesten/str0m)，Apple 平台使用系统加密接口，Windows 使用 CNG，其他目标使用 AWS-LC。
+库通过 Cargo 集成，无需常驻进程。它不启动线程、不创建套接字，不访问屏幕、输入设备或剪贴板。正常依赖不含 FFmpeg、音视频编码器或 HTTP 服务。
+
+## 发送引擎
+
+`lzc-rtc` 自行管理 SDP、单路 UDP 的 ICE 受控端、SRTP/SRTCP 封装、RTP 分片、RTCP、发送节奏、重传和带宽反馈。完整的 [str0m](https://github.com/algesten/str0m) 仅用于测试，充当独立接收端。发布依赖保留 `str0m-proto` 中的密码接口与辅助函数，以及各平台加密适配库。DTLS 1.2 交给 [dimpl](https://docs.rs/dimpl/)，Apple 平台使用系统加密接口，Windows 使用 CNG，其他目标使用 AWS-LC。
+
+- [ICE 连接检查](src/ice.rs)仅向经过认证的请求来源发起反向验证。支持浏览器作为控制端，在单个 BUNDLE 上复用音视频和 RTCP。只有对端提名、反向检查通过并核对 SDP 中的 SHA-256 证书指纹后，才允许出媒体包。检查流程见 [RFC 8445](https://www.rfc-editor.org/rfc/rfc8445.html)。按 [RFC 7675](https://www.rfc-editor.org/rfc/rfc7675.html#section-5.1) 定期确认对端仍同意收流，30 秒无有效应答就关闭会话。
+- [媒体保护](src/secure.rs)按照 [DTLS-SRTP](https://www.rfc-editor.org/rfc/rfc5764.html) 导出密钥，支持 [AES-CM/HMAC](https://www.rfc-editor.org/rfc/rfc3711.html) 和 [AES-GCM](https://www.rfc-editor.org/rfc/rfc7714.html)。控制包校验通过后才推进防重放窗口。每次新会话使用独立证书、ICE 凭据和密钥。
+- [发送器](src/rtp.rs)优先调度 Opus，视频按码率分片发送。重传历史最多保留 1024 个包，超过 500 毫秒的包不再重传。协商到 RTX 时使用独立序号和 SSRC，未协商时重发原密文。
+- [带宽控制](src/bandwidth.rs)依据传输层反馈、RTCP 接收报告和 REMB 调整速率估计。桌面静止时不因低丢包持续抬高估算。该算法面向单路桌面，尚需跨网弱网对照测试。
 
 ## 宿主接入
 
@@ -13,7 +22,7 @@
 lzc-rtc = { path = "../lzc-rtc" }
 ```
 
-浏览器创建一路 `recvonly` 视频和可选的一路 `recvonly` 音频。宿主通过已认证的信令通道获取原始 SDP offer，并将 answer 发回同一个会话。每个实例绑定一个具体的 UDP 地址，宿主必须在收发和交换候选地址前实施网络准入策略。当前版本支持主机候选地址及远端增量 UDP 候选地址，未内置地址发现或 TURN 中继。
+浏览器创建一路 `recvonly` 视频和可选的一路 `recvonly` 音频。宿主通过已认证的信令通道获取原始 SDP offer，并将 answer 发回同一个会话。每个实例绑定一个具体的 UDP 地址，宿主必须在收发和交换候选地址前实施网络准入策略。当前版本需要浏览器能访问这个地址。`add_remote_candidate` 只检查 UDP 候选格式。库不主动扫描信令中的地址，不内置地址发现、TURN、DataChannel 或 ICE 重启。网络路径变更时请关闭旧会话并重新协商。
 
 ```rust
 use lzc_rtc::{Config, Decoder, Encoder, Error, Session, VideoCodec, VideoPath};
@@ -47,9 +56,11 @@ fn software_avc() -> VideoPath {
 
 ### 事件循环
 
+宿主可在启动时调用 `Session::prepare()?`，提前完成一次加密组件自检。省略时首次建连自动完成。升级旧代码时注意 `Error::Transport` 携带的错误类型变为 `dimpl::Error`，另有 `Crypto` 和 `PeerFingerprint`。指纹错误必须终止本次协商。任何兼容回退都要受原有会话鉴权约束。
+
 1. 调用 `accept` 后，以及每次提交一个网络包、候选地址、定时器或媒体输入后，循环调用 `poll_output()`，直到 `Timeout` 或 `Closed`。未排空时再次写入会返回 `DrainRequired`。
 2. 按宿主的地址策略发送 `Transmit`，使用最近一次 `Timeout` 的单调时间设置定时器，触发时调用 `handle_timeout`。收到 UDP 数据时调用 `receive`。默认建连期限为 8 秒。
-3. 收到 `Connected` 时安排首个关键帧。采集前调用 `video_ready`，积压时跳过原始帧。收到 PLI 或 FIR 后安排新的关键帧，按 `BandwidthEstimate` 分配总带宽。每次 `Stats` 报告实际发送速率、往返延迟、丢包和当前候选地址等信息。
+3. 收到 `Connected` 时安排首个关键帧。采集前调用 `video_ready`，积压时跳过原始帧。已有新关键帧时可直接提交，达到队列上限后用它替换陈旧的视频和重传队列。收到 PLI 或 FIR 后安排新的关键帧，按 `BandwidthEstimate` 分配总带宽。每次 `Stats` 报告实际发送速率、往返延迟、丢包和当前候选地址等信息。
 4. 使用同一单调时钟的采集时间，按时间递增调用 `write_video` 和 `write_opus`。视频每次传一个完整 Annex B 访问单元，禁用 B 帧。首帧和积压丢帧后须带 SPS、PPS 和独立可解码的画面，H.265 还须带 VPS。单帧上限 8 MiB。音频每次一个原始 Opus 包，最多 1100 字节，RTP 时钟为 48 kHz。
 5. 授权失效或切换桌面时立即 `close()`，丢弃宿主已取出的旧包，清除播放与编码队列。收到 `Closed` 后停止定时器并释放会话。
 
@@ -67,3 +78,17 @@ cargo clippy --all-targets --locked -- -D warnings
 统一入口需要 Python 3 和 Go。首次安装运行时需有 Gitee 访问权限，如有需要可对该命令设置 `GOPRIVATE=gitee.com/linakesi/spec-workflow`。开发测试的 Opus 编码器需要 CMake。测试映射和报告由 [项目执行器](spec-tests/project-ac-executor) 管理，报告留在 `spec-tests/.run-ac/`。
 
 完整播放验收默认在 macOS 通过 VideoToolbox 强制硬编，使用临时 WebKit 接收两种视频和 Opus，核对至少 20 个解码帧、10 个不同画面和非零音频信号。其他系统可通过 `--browser` 指定支持两种视频的 Chromium，通过 `--samples` 指定素材目录。分别用 [vt-sample.m](spec-tests/vt-sample.m) 生成其下的 `h264` 和 `h265` 目录，各包含 60 个编号从 `000.bin` 开始的访问单元。UDP 测试使用的 `desktop-idr.h264` 来自同一工具的第一帧，不包含用户桌面内容。
+
+在能同时提供两组硬编码样本时，用 `cargo run --locked --example loopback -- <素材根目录> auto` 验证自动协商。接收端仅支持 H.264 时应保留 H.264 和 Opus。强制测试某个编码时仍使用独立的单格式入口。
+
+## 体积测量
+
+先执行 `cargo fetch --locked`，再运行 `python3 spec-tests/measure.py`。脚本使用独立 Cargo 消费程序和项目的 `compact` 配置，检查生产依赖树，输出完整链接后的可执行文件和 gzip 级别 6 的字节数。测试入口会保留协商、收包、发送、定时和关闭代码，见 [size.rs](spec-tests/size.rs)。它只用于链接测量，实际播放由浏览器验收覆盖。
+
+| 平台 | 未压缩字节 | gzip 字节 |
+| --- | ---: | ---: |
+| macOS ARM64 | 789,104 | 419,607 |
+| Windows 10 x64 | 717,312 | 328,324 |
+| Linux x64 | 2,249,592 | 1,040,097 |
+
+2026-12-15 实测。macOS、Windows 使用 Rust 1.97.1，Linux 使用 1.89.0，静态链接 AWS-LC。原有 macOS 发送程序使用同样的优化参数为 1,837,488 字节。宿主通过 Cargo 集成时，需要在工作区根清单配置相同的构建参数。最终包体增量以宿主两次相同条件的打包结果为准。

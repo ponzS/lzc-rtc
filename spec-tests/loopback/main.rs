@@ -13,14 +13,28 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let dir = args.next().ok_or("missing frame directory")?;
-    let codec = match args.next().as_deref() {
-        Some("h264") => VideoCodec::H264,
-        Some("h265") => VideoCodec::H265,
-        _ => return Err("expected h264 or h265".into()),
+    let available = match args.next().as_deref() {
+        Some("h264") => vec![VideoCodec::H264],
+        Some("h265") => vec![VideoCodec::H265],
+        Some("auto") => vec![VideoCodec::H265, VideoCodec::H264],
+        _ => return Err("expected h264, h265 or auto".into()),
     };
-    let frames: Vec<Arc<[u8]>> = (0..60)
-        .map(|i| std::fs::read(Path::new(&dir).join(format!("{i:03}.bin"))).map(Arc::from))
-        .collect::<std::io::Result<_>>()?;
+    let mut samples = Vec::new();
+    for &codec in &available {
+        let mut path = Path::new(&dir).to_owned();
+        if available.len() > 1 {
+            path.push(if codec == VideoCodec::H265 {
+                "h265"
+            } else {
+                "h264"
+            });
+        }
+        let frames: Vec<Arc<[u8]>> = (0..60)
+            .map(|i| std::fs::read(path.join(format!("{i:03}.bin"))).map(Arc::from))
+            .collect::<std::io::Result<_>>()?;
+        samples.push((codec, frames));
+    }
+    Session::prepare()?;
     let server = Server::http("127.0.0.1:0")?;
     let origin = format!("http://{}", server.server_addr());
     println!("{origin}/");
@@ -50,11 +64,14 @@ fn main() -> Result<()> {
         let socket = UdpSocket::bind("127.0.0.1:0")?;
         let cfg = Config::new(
             socket.local_addr()?,
-            [VideoPath {
-                codec,
-                encoder: Encoder::Hardware,
-                decoder: Decoder::Unknown,
-            }],
+            available
+                .iter()
+                .map(|&codec| VideoPath {
+                    codec,
+                    encoder: Encoder::Hardware,
+                    decoder: Decoder::Unknown,
+                })
+                .collect::<Vec<_>>(),
         );
         let (session, answer) = match Session::accept(cfg, &sdp, Instant::now()) {
             Ok(v) => v,
@@ -65,7 +82,12 @@ fn main() -> Result<()> {
         };
         eprintln!("negotiated {:?}", session.negotiated());
         req.respond(Response::from_string(answer))?;
-        return stream(session, socket, &frames, &server, &origin);
+        let frames = &samples
+            .iter()
+            .find(|(codec, _)| *codec == session.negotiated().video.codec)
+            .ok_or("missing negotiated sample")?
+            .1;
+        return stream(session, socket, frames, &server, &origin);
     }
 }
 

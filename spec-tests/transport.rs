@@ -1,5 +1,5 @@
-//! Two complete WebRTC endpoints over real UDP on loopback. Only one datagram
-//! is deliberately lost. The test never manufactures RTCP or plaintext RTP.
+//! Two complete WebRTC endpoints over real UDP on loopback. The loss tests
+//! drop real encrypted datagrams without manufacturing RTCP or plaintext RTP.
 use lzc_rtc::{
     CloseReason, Config, Decoder, Encoder, Error, KeyframeRequest, Output, Session, Stats,
     VideoCodec, VideoPath,
@@ -22,8 +22,9 @@ struct Pair {
     rx: UdpSocket,
     mid: Mid,
     drop_at: Option<usize>,
+    burst: usize,
     data_packets: usize,
-    missing: Option<u16>,
+    missing: Vec<u16>,
     rtx: bool,
     repaired: bool,
     pli: bool,
@@ -32,7 +33,7 @@ struct Pair {
 }
 
 impl Pair {
-    fn connect() -> Self {
+    fn begin(tamper: bool) -> Self {
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         tx.set_nonblocking(true).unwrap();
@@ -56,27 +57,42 @@ impl Pair {
                 decoder: Decoder::Unknown,
             }],
         );
-        let (sender, answer) = Session::accept(cfg, &offer.to_sdp_string(), start).unwrap();
+        let mut sdp = offer.to_sdp_string();
+        if tamper {
+            let prefix = "a=fingerprint:sha-256 ";
+            let start = sdp.find(prefix).unwrap() + prefix.len();
+            let other = if &sdp[start..start + 2] == "00" {
+                "01"
+            } else {
+                "00"
+            };
+            sdp.replace_range(start..start + 2, other);
+        }
+        let (sender, answer) = Session::accept(cfg, &sdp, start).unwrap();
         receiver
             .sdp_api()
             .accept_answer(pending, SdpAnswer::from_sdp_string(&answer).unwrap())
             .unwrap();
-        let mut pair = Self {
+        Self {
             sender,
             receiver,
             tx,
             rx,
             mid,
             drop_at: None,
+            burst: 1,
             data_packets: 0,
-            missing: None,
+            missing: Vec::new(),
             rtx: false,
             repaired: false,
             pli: false,
             bwe: false,
             stats: Stats::default(),
-        };
-        let until = start + Duration::from_secs(5);
+        }
+    }
+    fn connect() -> Self {
+        let mut pair = Self::begin(false);
+        let until = Instant::now() + Duration::from_secs(5);
         while !pair.sender.is_connected() || !pair.receiver.is_connected() {
             assert!(Instant::now() < until, "ICE/DTLS did not connect");
             pair.step();
@@ -88,9 +104,12 @@ impl Pair {
     }
 
     fn drain_sender(&mut self) -> Instant {
+        self.try_drain_sender().unwrap()
+    }
+    fn try_drain_sender(&mut self) -> Result<Instant, Error> {
         loop {
-            match self.sender.poll_output().unwrap() {
-                Output::Timeout(deadline) => return deadline,
+            match self.sender.poll_output()? {
+                Output::Timeout(deadline) => return Ok(deadline),
                 Output::Transmit { destination, data } => {
                     assert_eq!(destination, self.rx.local_addr().unwrap());
                     let n = self.sender.negotiated();
@@ -98,12 +117,15 @@ impl Pair {
                         let pt = data[1] & 0x7f;
                         if pt == n.video_pt {
                             self.data_packets += 1;
-                            if self.drop_at == Some(self.data_packets) {
-                                self.missing = Some(u16::from_be_bytes([data[2], data[3]]));
+                            if self
+                                .drop_at
+                                .is_some_and(|i| (i..i + self.burst).contains(&self.data_packets))
+                            {
+                                self.missing.push(u16::from_be_bytes([data[2], data[3]]));
                                 continue;
                             }
                         } else if Some(pt) == n.rtx_pt
-                            && self.missing.is_some()
+                            && !self.missing.is_empty()
                             && data[0] & 32 == 0
                         {
                             self.rtx = true;
@@ -128,17 +150,14 @@ impl Pair {
                     assert_eq!(t.destination, self.tx.local_addr().unwrap());
                     self.rx.send_to(&t.contents, t.destination).unwrap();
                 }
-                PeerOutput::Event(Event::MediaData(d)) => {
-                    if let Some(seq) = self.missing {
-                        let start = **d.seq_range.start() as u16;
-                        let end = **d.seq_range.end() as u16;
-                        if seq.wrapping_sub(start) <= end.wrapping_sub(start)
-                            && d.is_keyframe()
-                            && d.contiguous
-                        {
-                            self.repaired = true;
-                        }
-                    }
+                PeerOutput::Event(Event::MediaData(d))
+                    if !self.missing.is_empty() && d.is_keyframe() && d.contiguous =>
+                {
+                    let start = **d.seq_range.start() as u16;
+                    let end = **d.seq_range.end() as u16;
+                    self.missing
+                        .retain(|seq| seq.wrapping_sub(start) > end.wrapping_sub(start));
+                    self.repaired = self.missing.is_empty();
                 }
                 _ => {}
             }
@@ -190,8 +209,18 @@ impl Pair {
 
 #[test]
 fn feedback_retransmits_lost_packet_and_delivers_pli() {
+    recover(1);
+}
+
+#[test]
+fn repairs_three_consecutive_missing_packets() {
+    recover(3);
+}
+
+fn recover(burst: usize) {
     let mut pair = Pair::connect();
-    pair.drop_at = Some(14);
+    pair.burst = burst;
+    pair.drop_at = Some(if burst == 1 { 14 } else { 3 });
     let mut requested = false;
     let mut next = Instant::now();
     let deadline = next + Duration::from_secs(6);
@@ -200,7 +229,9 @@ fn feedback_retransmits_lost_packet_and_delivers_pli() {
         pair.drain_sender();
         if Instant::now() >= next {
             let now = Instant::now();
-            pair.sender.write_video(VideoCodec::H264, now, IDR).unwrap();
+            if pair.sender.video_ready(now) {
+                pair.sender.write_video(VideoCodec::H264, now, IDR).unwrap();
+            }
             next = now + Duration::from_millis(40);
         }
         if pair.repaired && !requested {
@@ -223,6 +254,7 @@ fn feedback_retransmits_lost_packet_and_delivers_pli() {
     );
     assert!(pair.repaired && pair.rtx && pair.stats.video_nacks > 0);
     assert!(pair.pli && pair.bwe && pair.stats.send_bps > 0);
+    assert!(pair.missing.is_empty() && pair.stats.video_retransmits >= burst as u64);
     assert_eq!(pair.stats.remote_addr, Some(pair.rx.local_addr().unwrap()));
 }
 
@@ -250,4 +282,73 @@ fn revoke_before_drain_discards_queued_video() {
         session.write_opus(now, vec![1]),
         Err(Error::Closed)
     ));
+}
+
+#[test]
+fn expires_when_authenticated_checks_stop() {
+    let mut pair = Pair::connect();
+    let now = Instant::now();
+    pair.sender
+        .handle_timeout(now + Duration::from_secs(31))
+        .unwrap();
+    assert!(matches!(
+        pair.sender.poll_output(),
+        Ok(Output::Closed(CloseReason::IceDisconnected))
+    ));
+    assert!(!pair.sender.is_connected());
+}
+
+#[test]
+fn fingerprint_mismatch_never_authorizes_media() {
+    let mut pair = Pair::begin(true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(!pair.sender.is_connected());
+        assert!(Instant::now() < deadline);
+        match pair.try_drain_sender() {
+            Err(Error::PeerFingerprint) => break,
+            Ok(_) => pair.step(),
+            other => panic!("unexpected fingerprint result: {other:?}"),
+        }
+    }
+    assert_eq!(pair.data_packets, 0);
+    assert!(matches!(
+        pair.sender.poll_output(),
+        Ok(Output::Closed(CloseReason::Remote))
+    ));
+    assert!(matches!(
+        pair.sender
+            .write_video(VideoCodec::H264, Instant::now(), IDR),
+        Err(Error::Closed)
+    ));
+}
+
+#[test]
+fn fresh_desktop_keyframe_supersedes_stale_video() {
+    let mut pair = Pair::connect();
+    let mut large = IDR.to_vec();
+    large.resize(200_000, 0x21);
+    let t = Instant::now();
+    pair.sender.write_video(VideoCodec::H264, t, large).unwrap();
+    pair.drain_sender();
+    let later = t + Duration::from_millis(150);
+    assert!(!pair.sender.video_ready(later));
+    let delta = &[0, 0, 1, 0x41, 0x21][..];
+    assert!(matches!(
+        pair.sender.write_video(VideoCodec::H264, later, delta),
+        Err(Error::Backpressure)
+    ));
+    let before = pair.data_packets;
+    pair.sender
+        .write_video(VideoCodec::H264, later, IDR)
+        .unwrap();
+    pair.drain_sender();
+    for n in 1..=10 {
+        pair.sender
+            .handle_timeout(later + Duration::from_millis(n * 5))
+            .unwrap();
+        pair.drain_sender();
+    }
+    assert!(pair.sender.video_ready(later + Duration::from_millis(50)));
+    assert!((1..20).contains(&(pair.data_packets - before)));
 }
