@@ -4,6 +4,8 @@
 
 库通过 Cargo 集成，无需常驻进程。它不启动线程、不创建套接字，不访问屏幕、输入设备或剪贴板。正常依赖不含 FFmpeg、音视频编码器或 HTTP 服务。
 
+H.264 的 Constrained Baseline 和 Main 分别使用 `VideoCodec::H264` 与 `VideoCodec::H264Main`。宿主应根据编码器探测结果传入可用路径。仅当接收端明确提供对应 profile 和 packetization-mode=1 时才能协商 Main。客户端仅支持 Baseline 时，可通过另一条路径降级到 OpenH264。
+
 ## 发送引擎
 
 `lzc-rtc` 自行管理 SDP、单路 UDP 的 ICE 受控端、SRTP/SRTCP 封装、RTP 分片、RTCP、发送节奏、重传和带宽反馈。完整的 [str0m](https://github.com/algesten/str0m) 仅用于测试，充当独立接收端。发布依赖保留 `str0m-proto` 中的密码接口与辅助函数，以及各平台加密适配库。DTLS 1.2 交给 [dimpl](https://docs.rs/dimpl/)，Apple 平台使用系统加密接口，Windows 使用 CNG，其他目标使用 AWS-LC。

@@ -62,7 +62,7 @@ impl Frame {
             }
             let h = data[start];
             match codec {
-                VideoCodec::H264 => match h & 31 {
+                VideoCodec::H264 | VideoCodec::H264Main => match h & 31 {
                     1..=4 => {
                         independent.get_or_insert(false);
                     }
@@ -120,7 +120,7 @@ impl Frame {
             self.offset = nal.len();
         } else {
             let start = self.offset == 0;
-            let header = if self.codec == VideoCodec::H264 { 1 } else { 2 };
+            let header = if self.codec == VideoCodec::H265 { 2 } else { 1 };
             if start {
                 self.offset = header
             }

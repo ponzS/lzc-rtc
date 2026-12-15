@@ -195,13 +195,19 @@ impl<'a> Section<'a> {
         self.pts.iter().find_map(|&pt| {
             let fmt = self.params(pt, "fmtp:")?;
             let level = match codec {
-                VideoCodec::H264 if self.codec(pt, "H264/90000") => {
+                VideoCodec::H264 | VideoCodec::H264Main if self.codec(pt, "H264/90000") => {
                     if param(fmt, "packetization-mode", "0") != "1" {
                         return None;
                     }
                     let text = param(fmt, "profile-level-id", "42e01f");
                     let id = u32::from_str_radix(text, 16).ok()?;
-                    if text.len() != 6 || !matches!(id >> 8, 0x42e0 | 0x42c0 | 0x4de0 | 0x58c0) {
+                    let profile = id >> 8;
+                    let compatible = if codec == VideoCodec::H264Main {
+                        profile == 0x4d00
+                    } else {
+                        matches!(profile, 0x42e0 | 0x42c0 | 0x4de0 | 0x58c0)
+                    };
+                    if text.len() != 6 || !compatible || id as u8 == 0 {
                         return None;
                     }
                     id as u8

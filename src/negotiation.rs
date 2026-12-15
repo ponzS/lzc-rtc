@@ -8,6 +8,8 @@ use crate::Error;
 pub enum VideoCodec {
     /// Constrained Baseline, non-interleaved mode.
     H264,
+    /// Main profile (e.g. VA-API with CABAC), non-interleaved mode.
+    H264Main,
     /// HEVC Main, main tier, without decoding order numbers.
     H265,
 }
@@ -299,10 +301,11 @@ fn video_lines(
     let level = n.video_level;
     let fmtp = match n.video.codec {
         VideoCodec::H264 => format!("packetization-mode=1;profile-level-id=42e0{level:02x}"),
+        VideoCodec::H264Main => format!("packetization-mode=1;profile-level-id=4d00{level:02x}"),
         VideoCodec::H265 => format!("profile-id=1;tier-flag=0;level-id={level};tx-mode=SRST"),
     };
     let name = match n.video.codec {
-        VideoCodec::H264 => "H264",
+        VideoCodec::H264 | VideoCodec::H264Main => "H264",
         VideoCodec::H265 => "H265",
     };
     write!(out, "a=rtpmap:{pt} {name}/90000\r\na=fmtp:{pt} {fmtp}\r\n").unwrap();
