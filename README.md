@@ -117,3 +117,9 @@ cargo clippy --all-targets --locked -- -D warnings
 支持视频接收端主动声明的 [RTP playout-delay 扩展](https://webrtc.googlesource.com/src/+/refs/heads/main/docs/native-code/rtp-hdrext/playout-delay/README.md)。低抖动路径请求尽快呈现。有丢包、抖动超过 8 ms、平滑 RTT 超过 50 ms 或刚降速时，允许接收端在 0 至 250 ms 之间自行调节。播放时间由浏览器决定。扩展与 TWCC 共用 RTP 扩展头，拒绝有冲突的编号。未协商时不发送此提示，音频不使用此扩展。
 
 默认与 data-channel 构建各通过 19 项测试，Clippy 通过。media/sender 首轮 WebKit 在验证双控制通道后退出码 3，随后两次完整重测均为 7/7，尚未定位首轮失败原因。Mac 上 24 次连续点击至浏览器刷新回显的中位数为 65 ms，仍需针对静止后首次输入、弱网恢复和 4K 滚动做端到端评估。
+
+### 2026-12-17 静止后的首批视频
+
+静止 250 ms 之后，仅在近期测到低 RTT、低抖动、零丢包且未降速的连接上，允许首批 RTP 视频复用有限的空闲发送时间。额外使用的时间计入原发送计划，最多按 24 ms 和 12 个 1200 字节包中较小的额度计算。已用完、队列空、重传或清空媒体时恢复原有节奏，持续码率和音频调度不变。
+
+桌面回环每轮静止 8 至 11 秒，三次点击到浏览器刷新回显的中位数 Windows 从 128 降到 100 ms，Mac 从 180 降到 164 ms。样本较少，不能外推至公网。默认和 data-channel 测试各 19 项通过，Clippy 与 media/sender 7 项通过。

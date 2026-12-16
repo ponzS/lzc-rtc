@@ -108,6 +108,27 @@ impl Control {
             0
         }
     }
+    // Reuse time that the pacer spent idle to deliver a short screen
+    // update. Only do this after the receiver has confirmed a clean path.
+    pub fn video_credit(&self, now: Instant, bps: u64, loss: Option<f32>) -> Duration {
+        let normal = Duration::from_millis(2);
+        if self.recent(now)
+            && self.rtt_us <= 12_000
+            && self.rtt_us.saturating_sub(self.base_us) < 2_000
+            && self.jitter_us < 3_000
+            && self.trend_us < 1_000
+            && loss == Some(0.0)
+            && self.playout_max(now) == 0
+        {
+            // At most 12 full packets of saved credit, never more than
+            // 24 ms. Debit every packet as usual so this cannot raise the
+            // sustained rate or accrue indefinitely on a static desktop.
+            let cap = Duration::from_nanos(12 * 1200 * 8_000_000_000 / bps);
+            cap.clamp(normal, Duration::from_millis(24))
+        } else {
+            normal
+        }
+    }
     pub fn pacing_bps(&self, now: Instant) -> u64 {
         let factor = if self
             .reduced_at

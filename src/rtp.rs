@@ -89,6 +89,7 @@ pub(crate) struct Sender {
     history: VecDeque<Sent>,
     retries: VecDeque<u16>,
     due: Instant,
+    idle_burst: bool,
     pub cname: String,
 }
 
@@ -102,6 +103,7 @@ impl Sender {
             history: VecDeque::new(),
             retries: VecDeque::new(),
             due: now,
+            idle_burst: false,
             cname: plan.cname.clone(),
         })
     }
@@ -177,8 +179,14 @@ impl Sender {
         }
         let bytes = if let Some(repair) = self.repair(keys, now)? {
             stats.video_retransmits += 1;
+            self.idle_burst = false;
             repair
         } else if let Some(packet) = queue.next_video() {
+            // Only the first short burst after silence may use the saved
+            // time. Steady scrolling and retransmissions keep normal pacing.
+            if now.saturating_duration_since(self.due) >= Duration::from_millis(250) {
+                self.idle_burst = true;
+            }
             let id = self.video.index as u16;
             let bytes = self.video.send(keys, &mut self.control, now, &packet)?;
             if self.history.len() >= 1024 {
@@ -205,17 +213,22 @@ impl Sender {
         // keyframes while the host adapts frame size to the measured rate.
         let bps = self.control.pacing_bps(now);
         let delay = Duration::from_nanos((bytes.len() as u64 * 8_000_000_000 / bps).max(1));
-        // Give only the first few video packets additional startup credit.
-        // Always charge their full size to the following pacing deadlines.
-        let credit = if stats.video_packets <= 3 { 5 } else { 2 };
-        self.due = self.due.max(
-            now.checked_sub(Duration::from_millis(credit))
-                .unwrap_or(now),
-        ) + delay;
+        let credit = if stats.video_packets <= 3 {
+            Duration::from_millis(5)
+        } else if self.idle_burst {
+            self.control.video_credit(now, bps, stats.loss_fraction)
+        } else {
+            Duration::from_millis(2)
+        };
+        self.due = self.due.max(now.checked_sub(credit).unwrap_or(now)) + delay;
+        if self.due >= now || !queue.has_video() {
+            self.idle_burst = false;
+        }
         Ok(Some(bytes))
     }
 
     pub fn clear(&mut self) {
+        self.idle_burst = false;
         self.retries.clear();
         self.history.clear();
     }
