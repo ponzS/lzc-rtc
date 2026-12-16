@@ -20,6 +20,9 @@ pub(crate) struct Control {
     recovery_bps: u64,
     reduced_at: Option<Instant>,
     loss_run: u8,
+    received: u32,
+    missing: u32,
+    last_loss: Option<Instant>,
 }
 
 impl Control {
@@ -40,6 +43,9 @@ impl Control {
             recovery_bps: 0,
             reduced_at: None,
             loss_run: 0,
+            received: 0,
+            missing: 0,
+            last_loss: None,
         }
     }
     pub fn sent(&mut self, now: Instant) -> u16 {
@@ -74,7 +80,13 @@ impl Control {
         } else {
             // Age the floor slowly when routing changes.
             self.base_us = sample.min(self.base_us + 500);
-            self.rtt_us = (self.rtt_us * 3 + sample) / 4;
+            self.rtt_us = if sample <= self.base_us + 2_000 && sample <= 12_000 {
+                // The link is back at its original low latency. Do not keep
+                // treating a cleared queue as congested for several reports.
+                sample
+            } else {
+                (self.rtt_us * 3 + sample) / 4
+            };
         }
         self.signal_at = Some(now);
     }
@@ -108,8 +120,13 @@ impl Control {
             0
         }
     }
+    fn recent_loss(&self, now: Instant) -> bool {
+        self.last_loss
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1))
+    }
     fn clean_path(&self, now: Instant, loss: Option<f32>) -> bool {
         self.recent(now)
+            && !self.recent_loss(now)
             && self.rtt_us <= 12_000
             && self.rtt_us.saturating_sub(self.base_us) < 2_000
             && self.jitter_us < 3_000
@@ -132,7 +149,13 @@ impl Control {
         }
     }
     pub fn pacing_bps(&self, now: Instant, loss: Option<f32>, draining: bool) -> u64 {
-        let factor = if self
+        let factor = if self.recent_loss(now)
+            && self.recent(now)
+            && self.rtt_us.saturating_sub(self.base_us) > 12_000
+        {
+            // Do not spend burst headroom while losses and extra delay coexist.
+            100
+        } else if self
             .reduced_at
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(400))
             || self.trend_us > 3000
@@ -153,13 +176,25 @@ impl Control {
         (self.rate.saturating_mul(factor) / 100).max(64_000)
     }
     pub fn update(&mut self, now: Instant, loss: f32) {
+        if loss > 0.0 {
+            self.last_loss = Some(now);
+        }
         let elapsed = now.saturating_duration_since(self.last_change);
         if elapsed < Duration::from_millis(180) {
             return;
         }
         self.last_change = now;
+        let total = self.received.saturating_add(self.missing);
+        let loss = if total == 0 {
+            loss
+        } else {
+            loss.max(self.missing as f32 / total as f32)
+        };
+        self.received = 0;
+        self.missing = 0;
         // An idle screen tells us nothing about spare link capacity.
-        let busy = self.video_bits as f64 >= self.rate as f64 * elapsed.as_secs_f64() * 0.75;
+        let load = self.video_bits as f64 / (self.rate as f64 * elapsed.as_secs_f64());
+        let busy = load >= 0.75;
         self.video_bits = 0;
         let queue = self.recent(now)
             && self.rtt_us.saturating_sub(self.base_us) > 20_000 + self.jitter_us.min(40_000) * 2;
@@ -186,6 +221,23 @@ impl Control {
             self.limit(self.rate.saturating_mul(4) / 5);
             self.trend_us = 0;
             self.loss_run = 0;
+        } else if load >= 0.35
+            && self.rate < self.recovery_bps
+            && since < Duration::from_secs(4)
+            && since >= Duration::from_millis(450)
+            && !self.recent_loss(now)
+            && loss == 0.0
+            && self.trend_us < 1000
+            && self.recent(now)
+            && self.rtt_us <= 12_000
+            && self.rtt_us.saturating_sub(self.base_us) <= 2_000
+        {
+            // Bounded probing only after a clean, active interval.
+            self.limit(
+                self.rate
+                    .saturating_add(self.rate / 4)
+                    .min(self.recovery_bps),
+            );
         } else if busy
             && loss < 0.02
             && self.trend_us < 1500
@@ -241,8 +293,15 @@ impl Control {
         if total == 0 {
             return None;
         }
-        let loss = lost as f32 / total as f32;
-        self.update(now, loss);
+        // TWCC reports can arrive several times within one rate interval.
+        // Do not let the last small report erase earlier gaps or dominate it.
+        self.received = self.received.saturating_add(received);
+        self.missing = self.missing.saturating_add(lost);
+        if lost != 0 {
+            self.last_loss = Some(now);
+        }
+        let loss = self.missing as f32 / self.received.saturating_add(self.missing) as f32;
+        self.update(now, 0.0);
         Some(loss)
     }
 }
