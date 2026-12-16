@@ -177,6 +177,7 @@ impl Sender {
         if now < self.due {
             return Ok(None);
         }
+        let draining = self.retries.is_empty() && queue.draining_keyframe(now);
         let bytes = if let Some(repair) = self.repair(keys, now)? {
             stats.video_retransmits += 1;
             self.idle_burst = false;
@@ -211,7 +212,7 @@ impl Sender {
         };
         // Bounded catch-up after waking late. Reserve headroom to drain
         // keyframes while the host adapts frame size to the measured rate.
-        let bps = self.control.pacing_bps(now);
+        let bps = self.control.pacing_bps(now, stats.loss_fraction, draining);
         let delay = Duration::from_nanos((bytes.len() as u64 * 8_000_000_000 / bps).max(1));
         let credit = if stats.video_packets <= 3 {
             Duration::from_millis(5)

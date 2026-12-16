@@ -1,7 +1,12 @@
 //! Annex B access units remain shared until the pacer needs the next packet.
 //! The retransmission buffer keeps packet-sized slices, never an entire old frame.
 use crate::{Error, Session, VideoCodec};
-use std::{collections::VecDeque, ops::Range, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque,
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const MAX_PAYLOAD: usize = 1150;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -162,11 +167,18 @@ pub(crate) struct Queue {
     pub audio: VecDeque<Payload>,
     bytes: usize,
     video_time: Option<u64>,
+    large_keyframe: Option<(u32, Instant)>,
     audio_time: Option<u64>,
 }
 impl Queue {
     pub fn has_video(&self) -> bool {
         !self.video.is_empty()
+    }
+    pub fn draining_keyframe(&self, now: Instant) -> bool {
+        self.large_keyframe.is_some_and(|(ts, at)| {
+            now.saturating_duration_since(at) < Duration::from_millis(120)
+                && self.video.front().is_some_and(|v| v.timestamp == ts)
+        })
     }
     pub fn next_video(&mut self) -> Option<Payload> {
         let packet = self.video.front_mut()?.packet();
@@ -237,6 +249,18 @@ impl Session {
         }
         if self.needs_keyframe && !independent {
             return Err(Error::KeyframeRequired);
+        }
+        // Only one large IDR per second is eligible. Repeated keyframe
+        // requests or large inter frames must not enable sustained bursts.
+        let now = captured.max(self.now);
+        if independent
+            && frame.data.len() >= 16 * 1024
+            && self
+                .queue
+                .large_keyframe
+                .is_none_or(|(_, at)| now.saturating_duration_since(at) >= Duration::from_secs(1))
+        {
+            self.queue.large_keyframe = Some((ts, now));
         }
         self.queue.bytes += frame.data.len();
         self.queue.video.push_back(frame);

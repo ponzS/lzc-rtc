@@ -108,18 +108,20 @@ impl Control {
             0
         }
     }
-    // Reuse time that the pacer spent idle to deliver a short screen
-    // update. Only do this after the receiver has confirmed a clean path.
-    pub fn video_credit(&self, now: Instant, bps: u64, loss: Option<f32>) -> Duration {
-        let normal = Duration::from_millis(2);
-        if self.recent(now)
+    fn clean_path(&self, now: Instant, loss: Option<f32>) -> bool {
+        self.recent(now)
             && self.rtt_us <= 12_000
             && self.rtt_us.saturating_sub(self.base_us) < 2_000
             && self.jitter_us < 3_000
             && self.trend_us < 1_000
             && loss == Some(0.0)
             && self.playout_max(now) == 0
-        {
+    }
+    // Reuse time that the pacer spent idle to deliver a short screen
+    // update. Only do this after the receiver has confirmed a clean path.
+    pub fn video_credit(&self, now: Instant, bps: u64, loss: Option<f32>) -> Duration {
+        let normal = Duration::from_millis(2);
+        if self.clean_path(now, loss) {
             // At most 12 full packets of saved credit, never more than
             // 24 ms. Debit every packet as usual so this cannot raise the
             // sustained rate or accrue indefinitely on a static desktop.
@@ -129,13 +131,22 @@ impl Control {
             normal
         }
     }
-    pub fn pacing_bps(&self, now: Instant) -> u64 {
+    pub fn pacing_bps(&self, now: Instant, loss: Option<f32>, draining: bool) -> u64 {
         let factor = if self
             .reduced_at
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(400))
             || self.trend_us > 3000
         {
             110
+        } else if draining
+            && self.rate >= 1_000_000
+            && self.rtt_us > 0
+            && self.clean_path(now, loss)
+        {
+            // Drain a large picture on a confirmed short, clean link. Keep
+            // the encoder's budget and repair priority unchanged and honor
+            // the ceiling even if the estimate is already close to it.
+            return self.rate.saturating_mul(3).min(self.ceiling);
         } else {
             135
         };
