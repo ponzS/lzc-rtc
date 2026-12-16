@@ -114,6 +114,7 @@ impl Reports {
                             );
                             if let Some(rtt) = now.saturating_duration_since(*at).checked_sub(delay)
                             {
+                                sender.control.report_rtt(now, rtt);
                                 stats.rtt = Some(rtt);
                             }
                         }

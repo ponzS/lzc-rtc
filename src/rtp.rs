@@ -118,6 +118,7 @@ impl Sender {
             };
             let entry = &mut self.history[i];
             if entry.id != seq
+                || !self.control.useful_repair(now, entry.at)
                 || entry
                     .last_repair
                     .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(15))
@@ -193,16 +194,11 @@ impl Sender {
         };
         // Bounded catch-up after waking late. Reserve headroom to drain
         // keyframes while the host adapts frame size to the measured rate.
-        let bps = self
-            .control
-            .rate
-            .saturating_mul(3)
-            .saturating_div(2)
-            .max(64000);
+        let bps = self.control.pacing_bps(now);
         let delay = Duration::from_nanos((bytes.len() as u64 * 8_000_000_000 / bps).max(1));
         // Give only the first few video packets additional startup credit.
         // Always charge their full size to the following pacing deadlines.
-        let credit = if stats.video_packets <= 6 { 12 } else { 3 };
+        let credit = if stats.video_packets <= 3 { 5 } else { 2 };
         self.due = self.due.max(
             now.checked_sub(Duration::from_millis(credit))
                 .unwrap_or(now),

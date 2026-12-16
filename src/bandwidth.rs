@@ -13,6 +13,13 @@ pub(crate) struct Control {
     sent: Vec<Option<(u16, Instant)>>,
     previous_arrival: Option<(i64, Instant)>,
     trend_us: i64,
+    jitter_us: u64,
+    rtt_us: u64,
+    base_us: u64,
+    signal_at: Option<Instant>,
+    recovery_bps: u64,
+    reduced_at: Option<Instant>,
+    loss_run: u8,
 }
 
 impl Control {
@@ -26,6 +33,13 @@ impl Control {
             sent: Vec::new(),
             previous_arrival: None,
             trend_us: 0,
+            jitter_us: 0,
+            rtt_us: 0,
+            base_us: 0,
+            signal_at: None,
+            recovery_bps: 0,
+            reduced_at: None,
+            loss_run: 0,
         }
     }
     pub fn sent(&mut self, now: Instant) -> u16 {
@@ -46,6 +60,51 @@ impl Control {
         self.video_bits = self.video_bits.saturating_add(bytes as u64 * 8);
     }
 
+    pub fn report_rtt(&mut self, now: Instant, rtt: Duration) {
+        if rtt.is_zero() || rtt > Duration::from_secs(5) {
+            return;
+        }
+        let sample = rtt.as_micros() as u64;
+        if self
+            .signal_at
+            .is_none_or(|at| now.saturating_duration_since(at) > Duration::from_secs(8))
+        {
+            self.base_us = sample;
+            self.rtt_us = sample;
+        } else {
+            // Age the floor slowly when routing changes.
+            self.base_us = sample.min(self.base_us + 500);
+            self.rtt_us = (self.rtt_us * 3 + sample) / 4;
+        }
+        self.signal_at = Some(now);
+    }
+    fn recent(&self, now: Instant) -> bool {
+        self.signal_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(5))
+    }
+    /// There is no receiver playout clock in a NACK. Use a conservative
+    /// repair horizon and leave the original history limit intact without RTT.
+    pub fn useful_repair(&self, now: Instant, sent: Instant) -> bool {
+        if !self.recent(now) {
+            return true;
+        }
+        let jitter = self.jitter_us.min(40_000);
+        let horizon = (120_000 + self.rtt_us + 3 * jitter).min(500_000);
+        now.saturating_duration_since(sent).as_micros() + u128::from(self.rtt_us / 2 + jitter)
+            < u128::from(horizon)
+    }
+    pub fn pacing_bps(&self, now: Instant) -> u64 {
+        let factor = if self
+            .reduced_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(400))
+            || self.trend_us > 3000
+        {
+            110
+        } else {
+            135
+        };
+        (self.rate.saturating_mul(factor) / 100).max(64_000)
+    }
     pub fn update(&mut self, now: Instant, loss: f32) {
         let elapsed = now.saturating_duration_since(self.last_change);
         if elapsed < Duration::from_millis(180) {
@@ -55,11 +114,43 @@ impl Control {
         // An idle screen tells us nothing about spare link capacity.
         let busy = self.video_bits as f64 >= self.rate as f64 * elapsed.as_secs_f64() * 0.75;
         self.video_bits = 0;
-        if loss >= 0.05 || self.trend_us > 6000 {
+        let queue = self.recent(now)
+            && self.rtt_us.saturating_sub(self.base_us) > 20_000 + self.jitter_us.min(40_000) * 2;
+        let delay_limit = 4_000 + self.jitter_us.min(16_000) as i64 / 2;
+        self.loss_run = if loss >= 0.05 {
+            self.loss_run.saturating_add(1)
+        } else {
+            0
+        };
+        let congestion =
+            self.trend_us > delay_limit || (queue && (loss >= 0.02 || self.trend_us > 1200));
+        // A single mildly lossy report without increasing delay is ambiguous.
+        let loss_event = loss >= 0.10 || self.loss_run >= 2 || (!self.recent(now) && loss >= 0.05);
+        let since = self
+            .reduced_at
+            .map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+        if (congestion || loss_event) && (since >= Duration::from_millis(350) || loss >= 0.20) {
+            self.recovery_bps = if since > Duration::from_secs(3) {
+                self.rate
+            } else {
+                self.recovery_bps.max(self.rate)
+            };
+            self.reduced_at = Some(now);
             self.limit(self.rate.saturating_mul(4) / 5);
             self.trend_us = 0;
-        } else if busy && loss < 0.02 && self.trend_us < 1500 {
-            self.limit(self.rate.saturating_add((self.rate / 20).max(10_000)));
+            self.loss_run = 0;
+        } else if busy
+            && loss < 0.02
+            && self.trend_us < 1500
+            && !queue
+            && since >= Duration::from_millis(450)
+        {
+            let gain = if self.rate < self.recovery_bps && since < Duration::from_secs(3) {
+                10
+            } else {
+                20
+            };
+            self.limit(self.rate.saturating_add((self.rate / gain).max(10_000)));
         }
     }
     pub fn feedback(&mut self, now: Instant, data: &[u8]) -> Option<f32> {
@@ -89,8 +180,11 @@ impl Control {
                 let delay = (arrival - prev) - gap.as_micros() as i64;
                 // Discard discontinuities such as a 24-bit reference clock wrap.
                 if delay.unsigned_abs() < 500_000 && gap < Duration::from_millis(500) {
+                    let deviation = (delay - self.trend_us).unsigned_abs();
+                    self.jitter_us = (self.jitter_us * 15 + deviation) / 16;
                     self.trend_us = (self.trend_us * 7 + delay) / 8;
                 } else {
+                    self.jitter_us = 0;
                     self.trend_us = 0
                 }
             }
