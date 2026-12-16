@@ -1,6 +1,7 @@
 //! Small, bounded JSEP offer reader for one video and optional bundled audio.
 use crate::{Error, VideoCodec};
 
+pub(crate) const PLAYOUT_DELAY: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
 pub(crate) const TWCC: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 
@@ -258,18 +259,37 @@ impl<'a> Section<'a> {
         if !self.feedback(pt, "transport-cc") {
             return None;
         }
-        self.attributes.iter().find_map(|line| {
+        self.extension(TWCC)
+    }
+    pub fn extension(&self, uri: &str) -> Option<u8> {
+        let id = self.attributes.iter().find_map(|line| {
             let mut fields = line.strip_prefix("extmap:")?.split_ascii_whitespace();
             let id = fields.next()?;
-            if fields.next()? != TWCC {
+            if fields.next()? != uri {
                 return None;
             }
             let (id, dir) = id.split_once('/').unwrap_or((id, "sendrecv"));
             if !matches!(dir, "sendrecv" | "recvonly") {
                 return None;
             }
-            id.parse().ok().filter(|id| (1..=14).contains(id))
-        })
+            id.parse::<u8>().ok().filter(|id| (1..=14).contains(id))
+        })?;
+        // An ambiguous ID cannot safely describe a one-byte RTP extension.
+        let matches = self
+            .attributes
+            .iter()
+            .filter_map(|line| {
+                line.strip_prefix("extmap:")?
+                    .split_ascii_whitespace()
+                    .next()?
+                    .split('/')
+                    .next()?
+                    .parse::<u8>()
+                    .ok()
+            })
+            .filter(|entry| *entry == id)
+            .count();
+        (matches == 1).then_some(id)
     }
 }
 

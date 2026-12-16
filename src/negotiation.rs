@@ -102,6 +102,7 @@ pub(crate) struct Stream {
     pub ssrc: u32,
     pub pt: u8,
     pub twcc: Option<u8>,
+    pub playout: Option<u8>,
 }
 pub(crate) struct Plan {
     pub selected: Negotiated,
@@ -166,6 +167,7 @@ pub(crate) fn select(
         ssrc: random_id()?.max(1),
         pt,
         twcc: media.twcc(pt),
+        playout: media.extension(offer::PLAYOUT_DELAY),
     };
     let rtx = media
         .rtx(pt)
@@ -174,6 +176,7 @@ pub(crate) fn select(
             ssrc: video.ssrc.wrapping_add(1).max(1),
             pt,
             twcc: video.twcc,
+            playout: video.playout,
         });
     let audio = if let Some(a) = sections.iter().find(|s| s.audio)
         && let Some(pt) = a.opus()
@@ -185,6 +188,7 @@ pub(crate) fn select(
             ssrc: video.ssrc.wrapping_add(2).max(2),
             pt,
             twcc: a.twcc(pt),
+            playout: None,
         })
     } else {
         None
@@ -272,6 +276,9 @@ pub(crate) fn select(
                 offer::TWCC
             )
             .unwrap();
+        }
+        if let Some(id) = track.playout {
+            write!(answer, "a=extmap:{id} {}\r\n", offer::PLAYOUT_DELAY).unwrap();
         }
         if s.audio {
             write!(answer, "a=rtpmap:{pt} opus/48000/2\r\n").unwrap();

@@ -93,6 +93,21 @@ impl Control {
         now.saturating_duration_since(sent).as_micros() + u128::from(self.rtt_us / 2 + jitter)
             < u128::from(horizon)
     }
+    // Video playout hint, maximum in 10 ms units. Leave room for repair
+    // on a jittery path and through the recovery period after backoff.
+    pub fn playout_max(&self, now: Instant) -> u8 {
+        if self.loss_run != 0
+            || self.jitter_us > 8_000
+            || self.rtt_us > 50_000
+            || self
+                .reduced_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(2))
+        {
+            25
+        } else {
+            0
+        }
+    }
     pub fn pacing_bps(&self, now: Instant) -> u64 {
         let factor = if self
             .reduced_at

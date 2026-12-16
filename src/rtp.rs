@@ -37,20 +37,29 @@ impl Track {
         now: Instant,
         p: &Payload,
     ) -> Result<Vec<u8>, Error> {
-        let mut h = [0; 20];
+        let mut h = [0; 24];
         h[0] = 0x80;
         h[1] = self.stream.pt | if p.marker { 0x80 } else { 0 };
         h[2..4].copy_from_slice(&(self.index as u16).to_be_bytes());
         h[4..8].copy_from_slice(&p.timestamp.to_be_bytes());
         h[8..12].copy_from_slice(&self.stream.ssrc.to_be_bytes());
-        let len = if let Some(id) = self.stream.twcc {
+        let mut len = 12;
+        if self.stream.twcc.is_some() || self.stream.playout.is_some() {
             h[0] |= 0x10;
-            h[12..17].copy_from_slice(&[0xbe, 0xde, 0, 1, id << 4 | 1]);
-            h[17..19].copy_from_slice(&feedback.sent(now).to_be_bytes());
-            20
-        } else {
-            12
-        };
+            h[12..14].copy_from_slice(&[0xbe, 0xde]);
+            len = 16;
+            if let Some(id) = self.stream.twcc {
+                h[len] = id << 4 | 1;
+                h[len + 1..len + 3].copy_from_slice(&feedback.sent(now).to_be_bytes());
+                len += 3;
+            }
+            if let Some(id) = self.stream.playout {
+                h[len..len + 4].copy_from_slice(&[id << 4 | 2, 0, 0, feedback.playout_max(now)]);
+                len += 4;
+            }
+            len = (len + 3) & !3;
+            h[15] = ((len - 16) / 4) as u8;
+        }
         let packet = keys.rtp(self.stream.ssrc, self.index, &h[..len], &p.body)?;
         self.index += 1;
         self.packets = self.packets.wrapping_add(1);
