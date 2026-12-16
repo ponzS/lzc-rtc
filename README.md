@@ -12,8 +12,8 @@ H.264 的 Constrained Baseline 和 Main 分别使用 `VideoCodec::H264` 与 `Vid
 
 - [ICE 连接检查](src/ice.rs)仅向经过认证的请求来源发起反向验证。支持浏览器作为控制端，在单个 BUNDLE 上复用音视频和 RTCP。只有对端提名、反向检查通过并核对 SDP 中的 SHA-256 证书指纹后，才允许出媒体包。检查流程见 [RFC 8445](https://www.rfc-editor.org/rfc/rfc8445.html)。按 [RFC 7675](https://www.rfc-editor.org/rfc/rfc7675.html#section-5.1) 定期确认对端仍同意收流，30 秒无有效应答就关闭会话。
 - [媒体保护](src/secure.rs)按照 [DTLS-SRTP](https://www.rfc-editor.org/rfc/rfc5764.html) 导出密钥，支持 [AES-CM/HMAC](https://www.rfc-editor.org/rfc/rfc3711.html) 和 [AES-GCM](https://www.rfc-editor.org/rfc/rfc7714.html)。控制包校验通过后才推进防重放窗口。每次新会话使用独立证书、ICE 凭据和密钥。
-- [发送器](src/rtp.rs)优先调度 Opus，视频按码率分片发送。重传历史最多保留 1024 个包，超过 500 毫秒的包不再重传。协商到 RTX 时使用独立序号和 SSRC，未协商时重发原密文。
-- [带宽控制](src/bandwidth.rs)依据传输层反馈、RTCP 接收报告和 REMB 调整速率估计。桌面静止时不因低丢包持续抬高估算。该算法面向单路桌面，尚需跨网弱网对照测试。
+- [发送器](src/rtp.rs)优先调度 Opus，视频按码率分片发送。重传历史最多保留 1024 个包，超过 500 毫秒的包不再重传。有新鲜 RTT 反馈时，还要用包龄、半程 RTT 和抖动估算能否及时送达。这个截止时间是发送端的估值，接收端的真实播放时刻不可见。协商到 RTX 时使用独立序号和 SSRC，未协商时重发原密文。
+- [带宽控制](src/bandwidth.rs)依据传输层反馈、RTCP 接收报告和 REMB 调整速率估计。配合 TWCC 延迟趋势、RTT 基线与抖动判断排队，避免仅因短时随机丢包过度降速。出现积压时缩减发包余量，链路恢复且有实际负载时逐步回升。桌面静止时不因低丢包持续抬高估算。该算法面向单路桌面，尚需跨网弱网对照测试。
 
 ## 宿主接入
 
@@ -94,3 +94,7 @@ cargo clippy --all-targets --locked -- -D warnings
 | Linux x64 | 2,249,592 | 1,040,097 |
 
 2026-12-15 实测。macOS、Windows 使用 Rust 1.97.1，Linux 使用 1.89.0，静态链接 AWS-LC。原有 macOS 发送程序使用同样的优化参数为 1,837,488 字节。宿主通过 Cargo 集成时，需要在工作区根清单配置相同的构建参数。最终包体增量以宿主两次相同条件的打包结果为准。
+
+### 2026-12-16 拥塞控制回归记录
+
+实现提交 `564fb46`。本地 Rust 测试 19 项通过，Clippy 已通过。跨网弱网、画质和长稳指标另做实测。宿主暂时需要恢复旧算法时，可一起还原 Cargo.toml 和 Cargo.lock 的库引用至 `f1ccd93`。
