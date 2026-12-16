@@ -24,6 +24,7 @@ struct Pair {
     drop_at: Option<usize>,
     burst: usize,
     data_packets: usize,
+    last_rtp_time: Option<u32>,
     missing: Vec<u16>,
     rtx: bool,
     repaired: bool,
@@ -82,6 +83,7 @@ impl Pair {
             drop_at: None,
             burst: 1,
             data_packets: 0,
+            last_rtp_time: None,
             missing: Vec::new(),
             rtx: false,
             repaired: false,
@@ -117,6 +119,8 @@ impl Pair {
                         let pt = data[1] & 0x7f;
                         if pt == n.video_pt {
                             self.data_packets += 1;
+                            self.last_rtp_time =
+                                Some(u32::from_be_bytes(data[4..8].try_into().unwrap()));
                             if self
                                 .drop_at
                                 .is_some_and(|i| (i..i + self.burst).contains(&self.data_packets))
@@ -331,8 +335,11 @@ fn fresh_desktop_keyframe_supersedes_stale_video() {
     let mut large = IDR.to_vec();
     large.resize(200_000, 0x21);
     let t = Instant::now();
+    assert_eq!(pair.sender.last_video_timestamp(), None);
     pair.sender.write_video(VideoCodec::H264, t, large).unwrap();
     pair.drain_sender();
+    let first = pair.last_rtp_time.unwrap();
+    assert_eq!(pair.sender.last_video_timestamp(), Some(first));
     let later = t + Duration::from_millis(150);
     assert!(!pair.sender.video_ready(later));
     let delta = &[0, 0, 1, 0x41, 0x21][..];
@@ -340,6 +347,7 @@ fn fresh_desktop_keyframe_supersedes_stale_video() {
         pair.sender.write_video(VideoCodec::H264, later, delta),
         Err(Error::Backpressure)
     ));
+    assert_eq!(pair.sender.last_video_timestamp(), Some(first));
     let before = pair.data_packets;
     pair.sender
         .write_video(VideoCodec::H264, later, IDR)
@@ -353,4 +361,6 @@ fn fresh_desktop_keyframe_supersedes_stale_video() {
     }
     assert!(pair.sender.video_ready(later + Duration::from_millis(50)));
     assert!((1..20).contains(&(pair.data_packets - before)));
+    assert_eq!(pair.last_rtp_time, Some(first.wrapping_add(13_500)));
+    assert_eq!(pair.sender.last_video_timestamp(), pair.last_rtp_time);
 }

@@ -75,7 +75,7 @@ fn software_avc() -> VideoPath {
 
 1. 调用 `accept` 后，以及每次提交一个网络包、候选地址、定时器或媒体输入后，循环调用 `poll_output()`，直到 `Timeout` 或 `Closed`。未排空时再次写入会返回 `DrainRequired`。
 2. 按宿主的地址策略发送 `Transmit`，使用最近一次 `Timeout` 的单调时间设置定时器，触发时调用 `handle_timeout`。收到 UDP 数据时调用 `receive`。默认建连期限为 8 秒。
-3. 收到 `Connected` 时安排首个关键帧。采集前调用 `video_ready`，积压时跳过原始帧。已有新关键帧时可直接提交，达到队列上限后用它替换陈旧的视频和重传队列。收到 PLI 或 FIR 后安排新的关键帧，按 `BandwidthEstimate` 分配总带宽。每次 `Stats` 报告实际发送速率、往返延迟、丢包和当前候选地址等信息。
+3. 收到 `Connected` 时安排首个关键帧。采集前调用 `video_ready`，积压时跳过原始帧。已有新关键帧时可直接提交，达到队列上限后用它替换陈旧的视频和重传队列。调用 `last_video_timestamp()` 可查询最后一次成功提交的视频 RTP 时间戳，时钟为 90 kHz，按 32 位回绕。首次成功前返回 `None`，拒绝写入不会推进时间。仅在同一会话内与接收端的画面反馈匹配，单独的时间戳不能证明已送达、已解码或已显示。收到 PLI 或 FIR 后安排新的关键帧，按 `BandwidthEstimate` 分配总带宽。每次 `Stats` 报告实际发送速率、往返延迟、丢包和当前候选地址等信息。
 4. 使用同一单调时钟的采集时间，按时间递增调用 `write_video` 和 `write_opus`。视频每次传一个完整 Annex B 访问单元，禁用 B 帧。首帧和积压丢帧后须带 SPS、PPS 和独立可解码的画面，H.265 还须带 VPS。单帧上限 8 MiB。音频每次一个原始 Opus 包，最多 1100 字节，RTP 时钟为 48 kHz。
 5. 授权失效或切换桌面时立即 `close()`，丢弃宿主已取出的旧包，清除播放与编码队列。收到 `Closed` 后停止定时器并释放会话。
 

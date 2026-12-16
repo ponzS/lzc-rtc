@@ -199,6 +199,14 @@ impl Session {
                 now.saturating_duration_since(frame.queued) < self.config.max_queue_delay
             })
     }
+    /// RTP timestamp of the last accepted video access unit, in this
+    /// session's 90 kHz wrapping clock. This is not a delivery receipt.
+    pub fn last_video_timestamp(&self) -> Option<u32> {
+        self.queue
+            .video_time
+            .map(|ticks| self.sender.video.base.wrapping_add(ticks as u32))
+    }
+
     /// Submit one complete Annex B access unit in presentation order.
     pub fn write_video(
         &mut self,
