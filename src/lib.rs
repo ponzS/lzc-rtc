@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 mod bandwidth;
+#[cfg(feature = "data-channel")]
+mod data;
 mod ice;
 mod media;
 mod negotiation;
@@ -107,6 +109,13 @@ pub enum Output {
     /// Total available bandwidth in bits/s, not a video-only budget.
     BandwidthEstimate(u64),
     Stats(Stats),
+    /// Authenticated application data on a negotiated stream. The caller
+    /// must authorize the action and validate the message before use.
+    #[cfg(feature = "data-channel")]
+    Data {
+        stream: u16,
+        data: Vec<u8>,
+    },
     /// Terminal. Stop timers and drop the session, including all cached packets.
     Closed(CloseReason),
 }
@@ -118,6 +127,8 @@ pub struct Session {
     alternatives: Vec<VideoPath>,
     ice: ice::Ice,
     secure: Handshake,
+    #[cfg(feature = "data-channel")]
+    channels: Option<Box<data::Channels>>,
     fingerprint: [u8; 32],
     sender: rtp::Sender,
     queue: media::Queue,
@@ -169,6 +180,9 @@ impl Session {
                 alternatives: plan.alternatives,
                 ice,
                 secure,
+                #[cfg(feature = "data-channel")]
+                channels: (!plan.active && sections.iter().any(|s| s.data))
+                    .then(data::Channels::new),
                 fingerprint: plan.fingerprint,
                 sender,
                 queue: media::Queue::default(),
@@ -316,6 +330,10 @@ impl Session {
         self.response = None;
         self.queue = media::Queue::default();
         self.sender.clear();
+        #[cfg(feature = "data-channel")]
+        {
+            self.channels = None;
+        }
         self.secure.keys = None;
     }
     fn emit(&mut self, destination: SocketAddr, data: Vec<u8>) -> Output {
@@ -349,13 +367,35 @@ impl Session {
         let Some(peer) = self.ice.address() else {
             return Ok(self.timeout(self.connect_by.min(check_due.unwrap_or(self.connect_by))));
         };
-        match self.secure.poll(&self.fingerprint)? {
-            HandshakeEvent::Packet(bytes) => return Ok(self.emit(peer, bytes)),
-            HandshakeEvent::Closed => {
-                self.stop(CloseReason::Remote);
-                return Ok(Output::Closed(CloseReason::Remote));
+        // Without application data only one handshake event is needed.
+        #[cfg_attr(not(feature = "data-channel"), allow(clippy::never_loop))]
+        loop {
+            match self.secure.poll(&self.fingerprint)? {
+                #[cfg(feature = "data-channel")]
+                HandshakeEvent::Application(bytes) => {
+                    if let Some(c) = self.channels.as_mut() {
+                        c.receive(self.now, peer, bytes);
+                    }
+                    continue;
+                }
+                HandshakeEvent::Packet(bytes) => return Ok(self.emit(peer, bytes)),
+                HandshakeEvent::Closed => {
+                    self.stop(CloseReason::Remote);
+                    return Ok(Output::Closed(CloseReason::Remote));
+                }
+                HandshakeEvent::Wait => {}
             }
-            HandshakeEvent::Wait => {}
+            #[cfg(feature = "data-channel")]
+            if self.secure.connected()
+                && let Some(c) = self.channels.as_mut()
+            {
+                match c.drive(self.now, &mut self.secure.dtls) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(()) => self.channels = None,
+                }
+            }
+            break;
         }
         let mut deadline = self.ice.expires().unwrap_or(self.connect_by);
         if let Some(t) = check_due {
@@ -371,6 +411,15 @@ impl Session {
             self.connected = true;
             self.next_report = self.now + Duration::from_millis(250);
             return Ok(Output::Connected);
+        }
+        #[cfg(feature = "data-channel")]
+        if let Some(c) = self.channels.as_mut() {
+            if let Some((stream, data)) = c.take() {
+                return Ok(Output::Data { stream, data });
+            }
+            if let Some(due) = c.deadline() {
+                deadline = deadline.min(due);
+            }
         }
         if let Some(kind) = self.reports.request.take() {
             return Ok(Output::KeyframeRequested(kind));

@@ -136,7 +136,10 @@ pub(crate) fn select(
     sections: &[Section<'_>],
     local_fingerprint: &[u8; 32],
 ) -> Result<Plan, Error> {
-    let media = sections.iter().find(|s| !s.audio).ok_or(Error::NoVideo)?;
+    let media = sections
+        .iter()
+        .find(|s| !s.audio && !s.data)
+        .ok_or(Error::NoVideo)?;
     let mut paths = config.video.clone();
     paths.retain(|p| p.decoder != Decoder::Unsupported);
     paths.sort_by_key(|p| {
@@ -213,7 +216,7 @@ pub(crate) fn select(
         random_id()?
     );
     for s in sections {
-        if !s.audio || audio.is_some() {
+        if (!s.audio || audio.is_some()) && !(s.data && active) {
             write!(answer, " {}", s.mid).unwrap();
         }
     }
@@ -222,6 +225,24 @@ pub(crate) fn select(
     for s in sections {
         let kind = if s.audio { "audio" } else { "video" };
         let mid = s.mid;
+        if s.data {
+            if active {
+                write!(answer, "m=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:{mid}\r\na=inactive\r\n").unwrap();
+            } else {
+                write!(answer, "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:{mid}\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:{password}\r\na=fingerprint:sha-256 {fingerprint}\r\na=setup:passive\r\na=sctp-port:5000\r\na=max-message-size:4096\r\n").unwrap();
+                if first {
+                    write!(
+                        answer,
+                        "a=candidate:1 1 udp 2130706431 {} {} typ host\r\na=end-of-candidates\r\n",
+                        local.ip(),
+                        local.port()
+                    )
+                    .unwrap();
+                    first = false;
+                }
+            }
+            continue;
+        }
         let Some(track) = (if s.audio { audio } else { Some(video) }) else {
             write!(answer,"m=audio 0 UDP/TLS/RTP/SAVPF {}\r\nc=IN IP4 0.0.0.0\r\na=mid:{mid}\r\na=inactive\r\n",s.pts[0]).unwrap();
             continue;

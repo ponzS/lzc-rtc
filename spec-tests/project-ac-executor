@@ -17,6 +17,7 @@ CASES = {
         "negotiation/usable_software_fallback_survives_unknown_decoder",
         "negotiation/webkit_hevc_defaults_apply_only_to_the_video_payload",
     ],
+    "SC-INPUT-CHANNELS": ["browser/input"],
     "SC-BROWSER-PLAYBACK": ["browser/h264+h265+opus"],
     "SC-RECOVERY-FEEDBACK": [
         "transport/feedback_retransmits_lost_packet_and_delivers_pli",
@@ -68,7 +69,7 @@ def prepare(selected, options, work, log):
                     raise RuntimeError(f"test missing: {case}")
     if "browser" in suites:
         # Build the executable without the Rust test harness.
-        records = command(["cargo", "build", "--locked", "--example", "loopback",
+        records = command(["cargo", "build", "--locked", "--example", "loopback", "--features", "data-channel",
                            "--message-format=json"], log, timeout=600)
         available["loopback"] = next(row["executable"] for row in map(json.loads, records.splitlines())
                                      if row.get("executable") and row["target"]["name"] == "loopback")
@@ -95,10 +96,10 @@ def terminate(proc):
             proc.wait()
 
 
-def playback(executable, options, work, log):
+def playback(executable, options, work, log, channels):
     for codec in ("h264", "h265"):
         samples = Path(options.get("--samples", work)) / codec
-        if not options.get("--samples"):
+        if not options.get("--samples") and not samples.exists():
             command([work/"generate", codec, samples], log)
         with subprocess.Popen([executable, samples, codec], stdout=subprocess.PIPE,
                               stderr=log, text=True) as sender:
@@ -106,6 +107,8 @@ def playback(executable, options, work, log):
                 address = sender.stdout.readline().strip()
                 if not address.startswith("http://127.0.0.1:"):
                     raise RuntimeError("local WebRTC sender did not start")
+                if channels:
+                    address += "#input"
                 if options.get("--browser"):
                     with subprocess.Popen([options["--browser"], "--headless", "--no-first-run",
                          "--disable-background-networking", "--autoplay-policy=no-user-gesture-required",
@@ -118,6 +121,10 @@ def playback(executable, options, work, log):
                             terminate(browser)
                 else:
                     raw = command([work/"webkit", address], log, timeout=20)
+                if channels:
+                    log.flush()
+                    if Path(log.name).read_text(errors="replace").count("verified control and motion") != (1 if codec == "h264" else 2):
+                        raise RuntimeError("browser input not delivered")
                 r = json.loads(raw)
                 if not (r.get("state") == "connected"
                         and r.get("video", "").lower() == "video/" + codec
@@ -160,7 +167,7 @@ def run(args, results):
                     for case in CASES[scenario]:
                         suite, test = case.split("/")
                         if suite == "browser":
-                            playback(available["loopback"], options, work, log)
+                            playback(available["loopback"], options, work, log, test == "input")
                         else:
                             command([available[suite], "--exact", test, "--nocapture"], log, timeout=20)
             except Exception as e:

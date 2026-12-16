@@ -537,6 +537,7 @@ dependencies = [
  "dimpl",
  "getrandom 0.3.4",
  "opus",
+ "sctp-proto",
  "str0m",
  "str0m-apple-crypto",
  "str0m-aws-lc-rs",

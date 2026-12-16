@@ -29,6 +29,8 @@ pub(crate) struct Handshake {
 }
 pub(crate) enum HandshakeEvent {
     Packet(Vec<u8>),
+    #[cfg(feature = "data-channel")]
+    Application(Vec<u8>),
     Wait,
     Closed,
 }
@@ -103,7 +105,13 @@ impl Handshake {
                     )?);
                 }
                 DtlsOutput::CloseNotify => return Ok(HandshakeEvent::Closed),
-                DtlsOutput::ApplicationData(_) => {}
+                DtlsOutput::ApplicationData(_bytes) =>
+                {
+                    #[cfg(feature = "data-channel")]
+                    if self.connected() {
+                        return Ok(HandshakeEvent::Application(_bytes.to_vec()));
+                    }
+                }
                 _ => return Err(Error::Crypto),
             }
         }

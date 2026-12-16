@@ -39,6 +39,12 @@ async function receive() {
         }
     };
     for (const kind of ['video', 'audio']) pc.addTransceiver(kind, {direction: 'recvonly'});
+    if (location.hash === "#input") {
+        const reliable = pc.createDataChannel("control", {negotiated:true,id:0,ordered:true});
+        const motion = pc.createDataChannel("motion", {negotiated:true,id:2,ordered:false,maxRetransmits:0});
+        reliable.onopen = () => { reliable.send("press"); reliable.send("release"); };
+        motion.onopen = () => motion.send("move");
+    }
     // The receiver initiates ICE checks toward the answer's loopback candidate.
     await pc.setLocalDescription(await pc.createOffer());
     const response = await fetch('/offer', {method:'POST', body:pc.localDescription.sdp});

@@ -134,6 +134,8 @@ impl Pair {
                     self.tx.send_to(&data, destination).unwrap();
                 }
                 Output::KeyframeRequested(KeyframeRequest::Pli) => self.pli = true,
+                #[cfg(feature = "data-channel")]
+                Output::Data { .. } => panic!("unexpected data on a media-only session"),
                 Output::Stats(s) => self.stats = s,
                 Output::BandwidthEstimate(rate) => self.bwe |= rate > 0,
                 Output::Closed(reason) => panic!("premature close: {reason:?}"),

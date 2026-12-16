@@ -106,6 +106,8 @@ fn stream(
         stereo.fill(0.15 * (std::f32::consts::TAU * i as f32 / 96.).sin());
     }
     let mut buf = [0; 65536];
+    #[cfg(feature = "data-channel")]
+    let mut received = 0;
     let mut index = 0;
     let start = Instant::now();
     let mut video_at = start;
@@ -148,6 +150,18 @@ fn stream(
                     eprintln!("connected");
                     video_at = Instant::now();
                     audio_at = video_at;
+                }
+                #[cfg(feature = "data-channel")]
+                Output::Data { stream, data } => {
+                    received |= match (stream, data.as_slice()) {
+                        (0, b"press") if received & 1 == 0 => 1,
+                        (0, b"release") if received & 3 == 1 => 2,
+                        (2, b"move") if received & 4 == 0 => 4,
+                        _ => return Err("unexpected, duplicate or out of order input".into()),
+                    };
+                    if received == 7 {
+                        eprintln!("verified control and motion");
+                    }
                 }
                 Output::Stats(s) => eprintln!("stats {s:?}"),
                 Output::BandwidthEstimate(_) => {}

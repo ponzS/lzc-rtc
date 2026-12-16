@@ -24,7 +24,20 @@ H.264 的 Constrained Baseline 和 Main 分别使用 `VideoCodec::H264` 与 `Vid
 lzc-rtc = { path = "../lzc-rtc" }
 ```
 
-浏览器创建一路 `recvonly` 视频和可选的一路 `recvonly` 音频。宿主通过已认证的信令通道获取原始 SDP offer，并将 answer 发回同一个会话。每个实例绑定一个具体的 UDP 地址，宿主必须在收发和交换候选地址前实施网络准入策略。当前版本需要浏览器能访问这个地址。`add_remote_candidate` 只检查 UDP 候选格式。库不主动扫描信令中的地址，不内置地址发现、TURN、DataChannel 或 ICE 重启。网络路径变更时请关闭旧会话并重新协商。
+浏览器创建一路 `recvonly` 视频和可选的一路 `recvonly` 音频。宿主通过已认证的信令通道获取原始 SDP offer，并将 answer 发回同一个会话。每个实例绑定一个具体的 UDP 地址，宿主必须在收发和交换候选地址前实施网络准入策略。当前版本需要浏览器能访问这个地址。`add_remote_candidate` 只检查 UDP 候选格式。库不主动扫描信令中的地址，不内置地址发现、TURN 或 ICE 重启。网络路径变更时请关闭旧会话并重新协商。
+
+### 可选的输入通道
+
+启用 Cargo feature `data-channel` 会引入 `sctp-proto 0.10.9`。浏览器发起 DTLS，SCTP 复用经验证的 BUNDLE 传输。只接收两条带外协商的流，无需 DCEP。浏览器在创建 offer 之前调用
+
+```js
+const control = pc.createDataChannel("control", { negotiated: true, id: 0, ordered: true });
+const motion = pc.createDataChannel("motion", { negotiated: true, id: 2, ordered: false, maxRetransmits: 0 });
+```
+
+`Output::Data { stream, data }` 只交付原始消息，单条最多 4096 字节，待取队列上限为 64 条。宿主负责授权、消息校验、输入顺序、确认及回退。未协商数据通道时继续使用原媒体路径。SCTP 异常仅停用数据通道。关闭会话会销毁待取队列。
+
+2026-12-16 在 Mac ARM64 上运行 `python3 spec-tests/measure.py` 及附加 `--data-channel` 的 compact 消费程序分别为 789120 和 1005888 字节，gzip -6 后为 421067 和 552083 字节。WebKit 七个场景通过，Brave 也通过了新增的双流用例。两者都用了真实 H.264、H.265 画面与 Opus 声音。
 
 ```rust
 use lzc_rtc::{Config, Decoder, Encoder, Error, Session, VideoCodec, VideoPath};

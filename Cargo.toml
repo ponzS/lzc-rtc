@@ -7,7 +7,12 @@ description = "Send-only WebRTC for remote desktops, with H.264, H.265, Opus and
 repository = "https://gitee.com/linakesi/lzc-rtc"
 publish = false
 
+[features]
+default = []
+data-channel = ["dep:sctp-proto"]
+
 [dependencies]
+sctp-proto = { version = "0.10.9", optional = true }
 thiserror = "2"
 
 # Reuse the platform DTLS and cipher adapters, not a WebRTC session engine.

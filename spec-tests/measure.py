@@ -1,4 +1,5 @@
 """Measure a linked consumer of the public API without test-only dependencies."""
+import argparse
 import gzip
 import json
 import os
@@ -11,6 +12,10 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-channel", action="store_true")
+    channels = parser.parse_args().data_channel
+    features = '["data-channel"]' if channels else '[]'
     manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     profiles = manifest[manifest.index("[profile.release]"):manifest.index("[dev-dependencies]")]
     target = ROOT / "target"
@@ -28,7 +33,7 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-lzc-rtc = {{ path = "../.." }}
+lzc-rtc = {{ path = "../..", features = {features} }}
 
 [[bin]]
 name = "rtc-size-probe"
@@ -41,8 +46,10 @@ path = "main.rs"
         tree = subprocess.check_output(
             ["cargo", "tree", "--offline", "--edges", "normal", "--prefix", "none"],
             cwd=where, env=env, text=True)
-        if any(line.startswith(("str0m ", "sctp-proto ")) for line in tree.splitlines()):
-            raise RuntimeError("a full WebRTC or SCTP stack entered the production build")
+        if any(line.startswith("str0m ") for line in tree.splitlines()):
+            raise RuntimeError("the full WebRTC stack entered the production build")
+        if any(line.startswith("sctp-proto ") for line in tree.splitlines()) != channels:
+            raise RuntimeError("SCTP dependency does not match selected features")
         subprocess.run(["cargo", "build", "--profile", "compact", "--offline", "--locked"],
                        cwd=where, env=env, check=True)
         exe = target / "compact" / ("rtc-size-probe.exe" if os.name == "nt" else "rtc-size-probe")

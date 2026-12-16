@@ -14,6 +14,7 @@ pub(crate) struct Transport<'a> {
 
 pub(crate) struct Section<'a> {
     pub audio: bool,
+    pub data: bool,
     pub mid: &'a str,
     pub pts: Vec<u8>,
     pub transport: Transport<'a>,
@@ -67,7 +68,7 @@ pub(crate) fn parse(sdp: &str) -> Result<Vec<Section<'_>>, Error> {
         .enumerate()
         .filter_map(|(i, s)| s.starts_with("m=").then_some(i))
         .collect::<Vec<_>>();
-    if !(1..=2).contains(&starts.len()) {
+    if starts.is_empty() || starts.len() > 2 + usize::from(cfg!(feature = "data-channel")) {
         return Err(Error::InvalidOffer);
     }
     let session = &all[..starts[0]];
@@ -79,9 +80,10 @@ pub(crate) fn parse(sdp: &str) -> Result<Vec<Section<'_>>, Error> {
     let mut result: Vec<Section<'_>> = Vec::new();
     for pair in starts.windows(2) {
         let mut parts = all[pair[0]][2..].split_ascii_whitespace();
-        let audio = match parts.next() {
-            Some("audio") => true,
-            Some("video") => false,
+        let (audio, data) = match parts.next() {
+            Some("audio") => (true, false),
+            Some("video") => (false, false),
+            Some("application") if cfg!(feature = "data-channel") => (false, true),
             _ => return Err(Error::InvalidOffer),
         };
         let port = parts
@@ -89,8 +91,21 @@ pub(crate) fn parse(sdp: &str) -> Result<Vec<Section<'_>>, Error> {
             .and_then(|s| s.parse::<u16>().ok())
             .ok_or(Error::InvalidOffer)?;
         let attr = &all[pair[0] + 1..pair[1]];
-        if (port == 0 && !attr.contains(&"a=bundle-only"))
-            || parts.next() != Some("UDP/TLS/RTP/SAVPF")
+        if port == 0 && !attr.contains(&"a=bundle-only") {
+            return Err(Error::InvalidOffer);
+        }
+        if data {
+            // WebRTC uses a single, bundled SCTP association, initiated by
+            // the browser. Never reinterpret arbitrary application sections.
+            if parts.next() != Some("UDP/DTLS/SCTP")
+                || parts.next() != Some("webrtc-datachannel")
+                || parts.next().is_some()
+                || attribute(attr, "a=sctp-port:")? != Some("5000")
+                || attr.contains(&"a=inactive")
+            {
+                return Err(Error::InvalidOffer);
+            }
+        } else if parts.next() != Some("UDP/TLS/RTP/SAVPF")
             || !attr.contains(&"a=rtcp-mux")
             || !attr.contains(&"a=recvonly")
             || attr
@@ -108,10 +123,12 @@ pub(crate) fn parse(sdp: &str) -> Result<Vec<Section<'_>>, Error> {
             pts.push(pt);
         }
         let mid = attribute(attr, "a=mid:")?.ok_or(Error::InvalidOffer)?;
-        if pts.is_empty()
+        if (!data && pts.is_empty())
             || !token(mid)
             || mid.len() > 32
-            || result.iter().any(|m| m.audio == audio || m.mid == mid)
+            || result
+                .iter()
+                .any(|m| (m.audio == audio && m.data == data) || m.mid == mid)
         {
             return Err(Error::InvalidOffer);
         }
@@ -143,6 +160,7 @@ pub(crate) fn parse(sdp: &str) -> Result<Vec<Section<'_>>, Error> {
         let attributes = attr.iter().filter_map(|s| s.strip_prefix("a=")).collect();
         result.push(Section {
             audio,
+            data,
             mid,
             pts,
             transport,
