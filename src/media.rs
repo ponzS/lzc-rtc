@@ -174,11 +174,12 @@ impl Queue {
     pub fn has_video(&self) -> bool {
         !self.video.is_empty()
     }
-    pub fn draining_keyframe(&self, now: Instant) -> bool {
-        self.large_keyframe.is_some_and(|(ts, at)| {
-            now.saturating_duration_since(at) < Duration::from_millis(120)
-                && self.video.front().is_some_and(|v| v.timestamp == ts)
-        })
+    pub fn draining_keyframe(&self, now: Instant) -> Option<(usize, Duration)> {
+        let (ts, at) = self.large_keyframe?;
+        let front = self.video.front()?;
+        let elapsed = now.saturating_duration_since(at);
+        (front.timestamp == ts && elapsed < Duration::from_millis(155))
+            .then_some((front.data.len(), elapsed))
     }
     pub fn next_video(&mut self) -> Option<Payload> {
         let packet = self.video.front_mut()?.packet();

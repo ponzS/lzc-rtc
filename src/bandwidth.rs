@@ -148,7 +148,12 @@ impl Control {
             normal
         }
     }
-    pub fn pacing_bps(&self, now: Instant, loss: Option<f32>, draining: bool) -> u64 {
+    pub fn pacing_bps(
+        &self,
+        now: Instant,
+        loss: Option<f32>,
+        keyframe: Option<(usize, Duration)>,
+    ) -> u64 {
         let factor = if self.recent_loss(now)
             && self.recent(now)
             && self.rtt_us.saturating_sub(self.base_us) > 12_000
@@ -161,7 +166,7 @@ impl Control {
             || self.trend_us > 3000
         {
             110
-        } else if draining
+        } else if let Some((bytes, elapsed)) = keyframe
             && self.rate >= 1_000_000
             && self.rtt_us > 0
             && self.clean_path(now, loss)
@@ -169,7 +174,20 @@ impl Control {
             // Drain a large picture on a confirmed short, clean link. Keep
             // the encoder's budget and repair priority unchanged and honor
             // the ceiling even if the estimate is already close to it.
-            return self.rate.saturating_mul(3).min(self.ceiling);
+            let normal = self.rate.saturating_mul(3);
+            // At a few Mbps a UHD IDR can outlive the entire 120 ms
+            // allowance. Aim for 100 ms of payload only on very short,
+            // stable paths. Recheck feedback before every packet.
+            let rate = if self.rate >= 4_000_000 && self.rtt_us <= 3_000 && self.jitter_us < 1_500 {
+                let demand = (bytes as u64).saturating_mul(80);
+                demand.clamp(normal, self.rate.saturating_mul(5))
+            } else {
+                normal
+            };
+            if elapsed < Duration::from_millis(120) || rate > normal {
+                return rate.min(self.ceiling);
+            }
+            135
         } else {
             135
         };

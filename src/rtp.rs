@@ -177,7 +177,11 @@ impl Sender {
         if now < self.due {
             return Ok(None);
         }
-        let draining = self.retries.is_empty() && queue.draining_keyframe(now);
+        let draining = if self.retries.is_empty() {
+            queue.draining_keyframe(now)
+        } else {
+            None
+        };
         let bytes = if let Some(repair) = self.repair(keys, now)? {
             stats.video_retransmits += 1;
             self.idle_burst = false;
