@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Send-only WebRTC for remote desktops, with H.264, H.265, Opus and RTCP feedback"
-repository = "https://gitee.com/linakesi/lzc-rtc"
+repository = "https://github.com/ponzS/lzc-rtc"
+license = "PolyForm-Noncommercial-1.0.0"
 publish = false
 
 [features]
