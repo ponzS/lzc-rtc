@@ -9,6 +9,11 @@ pub(crate) struct Control {
     ceiling: u64,
     last_change: Instant,
     video_bits: u64,
+    completed: u32,
+    sample_at: Instant,
+    sample_bits: u64,
+    sample_frames: u32,
+    repaired: Option<Instant>,
     seq: u16,
     sent: Vec<Option<(u16, Instant)>>,
     previous_arrival: Option<(i64, Instant)>,
@@ -32,6 +37,11 @@ impl Control {
             ceiling,
             last_change: now,
             video_bits: 0,
+            completed: 0,
+            sample_at: now,
+            sample_bits: 0,
+            sample_frames: 0,
+            repaired: None,
             seq: 0,
             sent: Vec::new(),
             previous_arrival: None,
@@ -62,8 +72,35 @@ impl Control {
     pub fn limit(&mut self, rate: u64) {
         self.rate = rate.clamp(self.ceiling.min(64_000), self.ceiling);
     }
-    pub fn video_sent(&mut self, bytes: usize) {
+    pub fn repair_sent(&mut self, now: Instant) {
+        self.repaired = Some(now);
+    }
+    pub fn video_sent(&mut self, bytes: usize, complete: bool) {
+        self.completed = self.completed.saturating_add(u32::from(complete));
         self.video_bits = self.video_bits.saturating_add(bytes as u64 * 8);
+    }
+
+    /// Called once at connection establishment. Respect applications that
+    /// explicitly request a small starting budget and all negotiated limits.
+    pub fn start_path(&mut self, now: Instant, rtt: Duration) -> Option<u64> {
+        if rtt.is_zero()
+            || rtt >= Duration::from_millis(20)
+            || self.rate < 4_000_000
+            || self.ceiling < 10_000_000
+        {
+            return None;
+        }
+        self.report_rtt(now, rtt);
+        let start = if rtt >= Duration::from_millis(15) {
+            10_000_000
+        } else if self.ceiling >= 30_000_000 {
+            18_000_000
+        } else {
+            12_000_000
+        };
+        let previous = self.rate;
+        self.limit(previous.max(start));
+        (self.rate > previous).then_some(self.rate)
     }
 
     pub fn report_rtt(&mut self, now: Instant, rtt: Duration) {
@@ -134,6 +171,15 @@ impl Control {
             && loss == Some(0.0)
             && self.playout_max(now) == 0
     }
+    pub fn short_path(&self, now: Instant, loss: Option<f32>) -> bool {
+        self.rate >= 4_000_000
+            && (1..=6_000).contains(&self.rtt_us)
+            && self.clean_path(now, loss)
+            && self
+                .repaired
+                .is_none_or(|at| now.saturating_duration_since(at) > Duration::from_secs(2))
+    }
+
     // Reuse time that the pacer spent idle to deliver a short screen
     // update. Only do this after the receiver has confirmed a clean path.
     pub fn video_credit(&self, now: Instant, bps: u64, loss: Option<f32>) -> Duration {
@@ -211,7 +257,8 @@ impl Control {
         self.received = 0;
         self.missing = 0;
         // An idle screen tells us nothing about spare link capacity.
-        let load = self.video_bits as f64 / (self.rate as f64 * elapsed.as_secs_f64());
+        let bits = self.video_bits;
+        let load = bits as f64 / (self.rate as f64 * elapsed.as_secs_f64());
         let busy = load >= 0.75;
         self.video_bits = 0;
         let queue = self.recent(now)
@@ -229,6 +276,36 @@ impl Control {
         let since = self
             .reduced_at
             .map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+        // Image admission and encoder time can leave the sender below
+        // 75% load even when every new frame is waiting on the link.
+        // Accumulate actual media over several feedback intervals. Do
+        // not infer spare capacity from a single fragmented keyframe.
+        let completed = std::mem::take(&mut self.completed);
+        let probe_limit = 50_000_000.min(self.ceiling);
+        let stable = !congestion
+            && !loss_event
+            && self.rate < probe_limit
+            && since >= Duration::from_secs(2)
+            && self.clean_path(now, Some(loss))
+            && (1..=6_000).contains(&self.rtt_us)
+            && self
+                .repaired
+                .is_none_or(|at| now.saturating_duration_since(at) > Duration::from_secs(2));
+        self.sample_frames = self.sample_frames.saturating_add(completed);
+        self.sample_bits = self.sample_bits.saturating_add(bits);
+        let span = now.saturating_duration_since(self.sample_at);
+        let check = span >= Duration::from_millis(550);
+        let probe = stable
+            && check
+            && span <= Duration::from_millis(1050)
+            && total > 0
+            && self.sample_frames >= 2
+            && self.sample_bits as f64 >= self.rate as f64 * span.as_secs_f64() * 0.24;
+        if check || !stable {
+            self.sample_at = now;
+            self.sample_frames = 0;
+            self.sample_bits = 0;
+        }
         if (congestion || loss_event) && (since >= Duration::from_millis(350) || loss >= 0.20) {
             self.recovery_bps = if since > Duration::from_secs(3) {
                 self.rate
@@ -256,6 +333,12 @@ impl Control {
                     .saturating_add(self.rate / 4)
                     .min(self.recovery_bps),
             );
+        } else if probe {
+            self.limit(if self.rate < 12_000_000 {
+                (self.rate + self.rate / 2).min(12_000_000).min(probe_limit)
+            } else {
+                (self.rate + self.rate / 5).min(probe_limit)
+            });
         } else if busy
             && loss < 0.02
             && self.trend_us < 1500

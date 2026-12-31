@@ -409,6 +409,12 @@ impl Session {
                 return Ok(self.timeout(deadline.min(self.connect_by)));
             }
             self.connected = true;
+            if let Some(rtt) = self.ice.initial_rtt()
+                && let Some(rate) = self.sender.control.start_path(self.now, rtt)
+            {
+                self.stats.estimated_bps = Some(rate);
+                self.reports.estimate = Some(rate);
+            }
             self.next_report = self.now + Duration::from_millis(250);
             return Ok(Output::Connected);
         }

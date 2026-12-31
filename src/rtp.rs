@@ -182,8 +182,12 @@ impl Sender {
         } else {
             None
         };
+        let burst = self.audio.is_none()
+            && self.retries.is_empty()
+            && self.control.short_path(now, stats.loss_fraction);
         let bytes = if let Some(repair) = self.repair(keys, now)? {
             stats.video_retransmits += 1;
+            self.control.repair_sent(now);
             self.idle_burst = false;
             repair
         } else if let Some(packet) = queue.next_video() {
@@ -197,6 +201,7 @@ impl Sender {
             if self.history.len() >= 1024 {
                 self.history.pop_front();
             }
+            let complete = packet.marker;
             let repair = if self.rtx.is_some() {
                 Repair::Rtx(packet)
             } else {
@@ -208,7 +213,7 @@ impl Sender {
                 repair,
                 last_repair: None,
             });
-            self.control.video_sent(bytes.len());
+            self.control.video_sent(bytes.len(), complete);
             stats.video_packets += 1;
             bytes
         } else {
@@ -217,9 +222,17 @@ impl Sender {
         // Bounded catch-up after waking late. Reserve headroom to drain
         // keyframes while the host adapts frame size to the measured rate.
         let bps = self.control.pacing_bps(now, stats.loss_fraction, draining);
+        let bps = if burst {
+            bps.max(self.control.rate.saturating_mul(5) / 2)
+        } else {
+            bps
+        };
         let delay = Duration::from_nanos((bytes.len() as u64 * 8_000_000_000 / bps).max(1));
         let credit = if stats.video_packets <= 3 {
             Duration::from_millis(5)
+        } else if burst {
+            // Recover the idle part of each frame period. Debit every RTP packet.
+            Duration::from_nanos((96 * 1024 * 8_000_000_000u64 / bps).min(32_000_000))
         } else if self.idle_burst {
             self.control.video_credit(now, bps, stats.loss_fraction)
         } else {

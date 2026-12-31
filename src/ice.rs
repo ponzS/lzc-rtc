@@ -19,6 +19,8 @@ struct Path {
     addr: SocketAddr,
     nominated: bool,
     verified: Option<Instant>,
+    initial_check: Option<Instant>,
+    initial_rtt: Option<Duration>,
     next: Instant,
     transaction: Option<[u8; 12]>,
     retries: u8,
@@ -55,6 +57,11 @@ impl Ice {
 
     pub fn address(&self) -> Option<SocketAddr> {
         self.selected
+    }
+    // Only the selected, verified path can seed the media estimator.
+    pub fn initial_rtt(&self) -> Option<Duration> {
+        self.selected?;
+        self.paths.first()?.initial_rtt
     }
     pub fn expires(&self) -> Option<Instant> {
         self.selected?;
@@ -131,6 +138,9 @@ impl Ice {
             packet.extend_from_slice(&[0, 0x24, 0, 4, 0x6e, 0xff, 0xff, 0xff]);
             packet.extend_from_slice(&[0x80, 0x29, 0, 8]);
             packet.extend_from_slice(&self.tie_breaker);
+            // A repeated transaction cannot identify which send elicited
+            // the response, so discard its timing sample.
+            path.initial_check = (path.retries == 0).then_some(now);
             path.next = now + Duration::from_millis(200 << path.retries);
             path.retries = (path.retries + 1).min(4);
         }
@@ -152,6 +162,10 @@ impl Ice {
         }
         path.transaction = None;
         if path.verified.is_none() {
+            path.initial_rtt = path
+                .initial_check
+                .take()
+                .and_then(|t| now.checked_duration_since(t));
             path.next = now + Duration::from_millis(4000 + u64::from(tx[1]) * 2000 / 255);
         }
         path.verified = Some(now);
@@ -180,6 +194,8 @@ impl Ice {
                     addr: source,
                     nominated,
                     verified: None,
+                    initial_check: None,
+                    initial_rtt: None,
                     next: now,
                     transaction: None,
                     retries: 0,
